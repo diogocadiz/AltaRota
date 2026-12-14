@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Changelog — TripperDash++</title>
+<meta name="description" content="What changed in every TripperDash++ version: live on the App Store, in TestFlight, and in progress.">
+<meta name="theme-color" content="#16181b">
+<link rel="canonical" href="https://tripperdash.kolaczek.cz/changelog">
+<meta name="apple-itunes-app" content="app-id=6801485851">
+<meta property="og:site_name" content="TripperDash++">
+<meta property="og:image" content="https://tripperdash.kolaczek.cz/og-image.jpg?v=1.2.0">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="TripperDash++ navigation on a Royal Enfield Tripper dash">
+<meta name="twitter:card" content="summary_large_image">
+<meta property="og:title" content="Changelog — TripperDash++">
+<meta property="og:description" content="What changed in every TripperDash++ version: live on the App Store, in TestFlight, and in progress.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://tripperdash.kolaczek.cz/changelog">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" type="image/png" href="../logo.png">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="stylesheet" href="../site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="../"><img src="../logo-96.png" alt="" width="38" height="38"><span>TripperDash++</span></a>
+    <nav aria-label="Main">
+      <button class="menu-btn" type="button" popovertarget="nav-menu" aria-label="Menu"><span aria-hidden="true">☰</span></button>
+      <ul class="nav" id="nav-menu" popover onclick="event.target.closest('a')&&this.hidePopover()">
+        <li class="opt"><a href="../#features">Features</a></li>
+        <li class="opt"><a href="../#screens">Screenshots</a></li>
+        <li class="opt"><a href="../#how">How it works</a></li>
+        <li class="opt"><a href="../changelog" aria-current="page">Changelog</a></li>
+        <li><a href="../support">Support</a></li>
+        <li class="opt"><a href="../donate">Donate <span aria-hidden="true">❤️</span></a></li>
+        <li class="opt"><a href="../privacy.html">Privacy</a></li>
+      </ul>
+      <a class="btn" href="https://apps.apple.com/app/id6801485851">Get the app</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+<div class="mast">
+  <div class="street plate">
+    <h1>Changelog</h1>
+    <p class="lead">What changed in every version of TripperDash++, newest first.</p>
+  </div>
+</div>
+
+<div class="page">
+  <div class="col">
+    <nav class="jump" aria-label="Sections">
+      <a href="#in-progress">In progress</a><a href="#in-testing">In testing</a><a href="#released">Released</a>
+    </nav>
+    <section class="rel" aria-labelledby="in-progress">
+      <h2 id="in-progress">In progress</h2>
+      <p class="rel-intro">Finished and merged for the next version, but not in any build yet.</p>
+      <article class="ver" aria-labelledby="v1-3-0">
+        <h3 id="v1-3-0">1.3.0</h3>
+        <p class="when">Next version</p>
+      <h4>✨ New</h4>
+      <ul>
+        <li><strong>Road hazards.</strong> Speed bumps, railway level crossings, fords, warning signs (falling rocks, slippery road, animals and a few more), toll booths and border crossings on your route, from OpenStreetMap: a warning triangle (a blue sign for toll booths and borders) on the dash map and, with voice guidance on, a spoken warning about 200 m before a speed bump and 400 m before the others. A row of speed bumps is announced once, and in town only one bump every 500 m is spoken. Turn them off, or pick which kinds you want, in Settings → Navigation → Alerts. In free ride, the railway crossings, fords, toll booths and borders around you are shown on the map. OpenStreetMap coverage varies, so a missing triangle doesn’t mean the road is clear.</li>
+        <li><strong>Places from OpenStreetMap in search.</strong> Destination search also lists places from OpenStreetMap that Apple Maps doesn’t know, in their own section below the Apple results. Helps most where Apple Maps has gaps, for example in parts of India.</li>
+        <li><strong>The dash stays connected with the phone locked, also without a ride.</strong> Before, a locked phone dropped the dash within seconds unless a ride was running. Now the dash’s music controls and phone status keep working with the phone in your pocket, for as long as the dash is connected.</li>
+        <li><strong>Navigation starts without the “Downloading map tiles” screen.</strong> The map ahead still loads in the background, as before.</li>
+      </ul>
+      </article>
+    </section>
+    <section class="rel" aria-labelledby="in-testing">
+      <h2 id="in-testing">In testing</h2>
+      <p class="rel-intro">In the TestFlight beta, not on the App Store yet. <a href="https://testflight.apple.com/join/QxnDKhMT">Join the beta</a>.</p>
+      <article class="ver" aria-labelledby="v1-2-0">
+        <h3 id="v1-2-0">1.2.0</h3>
+        <p class="when">TestFlight builds 1–3, 5–11 Dec 2026</p>
+      <h4>✨ New</h4>
+      <ul>
+        <li><strong>Voice guidance in Ukrainian 🇺🇦 and Russian.</strong> Two new languages in Settings → Navigation → Voice, twelve in all. A new install on a phone set to Ukrainian or Russian picks it automatically; the voices come with iOS, nothing to download.</li>
+        <li><strong>Fewer voice prompts.</strong> New setting in Settings → Navigation → Voice. It skips the prompt about 1 km before a turn and keeps the ones at about 300 m and at the turn. Speed-camera and speed-limit alerts stay.</li>
+        <li><strong>Two close turns in one prompt.</strong> When the next turn follows within 150 m, voice guidance says both at once (“In 300 metres, turn right, then turn left”) instead of two prompts a few seconds apart. In all 12 languages.</li>
+        <li><strong>What’s new.</strong> After an update, a short summary of the new version shows once on the home screen, never during a ride. It’s also in Settings → About.</li>
+      </ul>
+      <h4>🧭 Navigation</h4>
+      <ul>
+        <li><strong>Fuel along your route.</strong> While navigating, the Quick Ride widget’s Fuel button now picks the nearest fuel station ahead on your route (up to 30 km ahead and 500 m off the road), not the nearest one as the crow flies, which could be behind you. On a route with stops it looks up to the next stop. If there is none ahead, or you are not navigating, it takes the nearest station around you as before.</li>
+        <li><strong>No more roads closed to motorcycles.</strong> Routes avoid the expressways closed to two-wheelers in India, like the Delhi–Mumbai, Mumbai–Pune and Eastern Peripheral expressways. If every route Apple Maps offers uses one, the app asks again avoiding highways, and if there is still no way around, it says so instead of sending you onto it. The list of roads is updated from the TripperDash++ website, without an app update. Thanks to DEVPARMAR06 for the report.</li>
+        <li><strong>Fixed:</strong> searching for a place before the phone had found your location suggested places around the Czech Republic first. Without a location, search now looks worldwide. Thanks to Jayesh3087 for the report.</li>
+        <li><strong>Fixed:</strong> a place shared from Google Maps could put the destination on the map’s centre instead of the place itself, sometimes more than a kilometre away. The app now uses the place’s own pin. Thanks to sainihaal2347 for the report and md-shah for the fix.</li>
+      </ul>
+      <h4>⚙️ Settings</h4>
+      <ul>
+        <li><strong>Settings in categories.</strong> Your bikes stay on top; everything else moved to its own page: Map, Dash display, Navigation and About, each showing its current setting, with room to explain what the options do. In TestFlight builds, Export log is now right on the main Settings page.</li>
+        <li>Incoming call and Weather alerts moved to Dash display. The spoken speed-camera and speed-limit alerts now sit right under the alert they speak, in Navigation.</li>
+        <li><strong>Low Power Mode check.</strong> Check permissions (in About) now also shows whether Low Power Mode is on, since it slows the phone and the dash map can stutter.</li>
+      </ul>
+      <h4>🔌 Connection</h4>
+      <ul>
+        <li><strong>Reconnect during a ride.</strong> If the dash link drops while you navigate or free-ride, Connect now shows above Stop: tap it to join the bike’s Wi-Fi and get the dash back without ending the ride. Before, you had to stop navigation first.</li>
+      </ul>
+      <h4>🎵 Music</h4>
+      <ul>
+        <li><strong>Play/pause, volume and song details on the dash.</strong> On the dash’s now-playing screen, play/pause and the volume buttons now work, and the dash shows the song, artist and album. For the Music app (Apple Music) only, with the Apple Music permission (Settings → About → Check permissions); iPhone doesn’t let other apps read or control Spotify and other players.</li>
+      </ul>
+      <h4>⚡ Performance</h4>
+      <ul>
+        <li><strong>Smoother app while streaming.</strong> The dash map is now drawn in the background instead of on the app’s main thread. Before, the app froze for about 40 ms four times a second while the dash was streaming, so scrolling and planning a route stuttered. The dash itself looks and updates the same.</li>
+      </ul>
+      </article>
+    </section>
+    <section class="rel" aria-labelledby="released">
+      <h2 id="released">Released</h2>
+      <p class="rel-intro">Live on the App Store.</p>
+      <article class="ver" aria-labelledby="v1-1-0">
+        <h3 id="v1-1-0">1.1.0</h3>
+        <p class="when">TestFlight 29 Nov 2026 · App Store 5 Dec 2026</p>
+      <h4>✨ New</h4>
+      <ul>
+        <li><strong>3D map.</strong> The dash map now tilts 55° towards the road ahead, so you see about twice as far, with a blue sky over the horizon (dark at night). Your position marker lies on the map with it. Zoom out and the map flattens, like in Google Maps. On by default; turn it off in Settings → Map → <em>3D map</em>.</li>
+        <li><strong>Compass.</strong> The bottom row of the dash can show a compass tape instead of the route progress bar: Settings → Map → <em>Bottom row</em> (Route progress, Compass or Off). With Route progress, free rides show the compass, since there is no route to measure.</li>
+        <li><strong>Sunset pill.</strong> A small sunset glyph and the local sunset time on the dash map when you will arrive after dark. It looks at where you will be along the route when the sun sets, not at your start or your destination, so a route across half a continent still gets the right time. It only appears when dusk (the sun 6° below the horizon) falls before your arrival, so there is no warning on a Nordic white night. It follows the <strong>Weather alerts</strong> switch.</li>
+        <li><strong>Spoken speed-limit warning.</strong> New setting <em>Speak speed-limit warnings</em> in Voice guidance (off by default). The app says “Speed limit 50” once when you go over the posted limit, by the same margin that lights the sign. It works in navigation and free ride, in all 10 voice languages, and a turn prompt always takes priority.</li>
+        <li><strong>Voice guidance in Brazilian Portuguese and Hindi.</strong> Two new languages in Settings → Voice guidance, ten in all. A new install on a phone set to Portuguese or Hindi picks it automatically; the voices come with iOS, nothing to download.</li>
+        <li><strong>Voice guidance in miles.</strong> With the units set to miles, English prompts now say “In half a mile” and “In 1000 feet” instead of kilometres and metres. With the phone’s region set to India, English guidance uses the Indian English voice.</li>
+      </ul>
+      <h4>🧭 Navigation</h4>
+      <ul>
+        <li><strong>Share from Kurviger.</strong> Share a Kurviger route (Share → Route, a kurv.gr link) to TripperDash++ and it plans the route with all its points in order, including the shaping points, so the legs follow the curvy roads you planned. Routing between the points still uses Apple Maps.</li>
+        <li><strong>Share from Calimoto.</strong> Share a Calimoto route link to TripperDash++ and it imports the whole route into Saved routes and plans it, like an imported GPX track.</li>
+        <li><strong>Open GPX files from other apps.</strong> A GPX file shared from another app (an export from Kurviger, Calimoto, Scenic, a file in Files or Mail) now offers TripperDash++ in the share sheet. It lands in Saved routes and is planned straight away, joining the route at the nearest point when you are already partway along. During a ride it is only saved.</li>
+        <li><strong>Fuel adds a stop.</strong> While navigating, the Quick Ride widget’s Fuel button now adds the nearest fuel station as the next stop and keeps your destination and later stops, instead of replacing the route.</li>
+        <li><strong>Speed limits on long routes.</strong> The posted limits are now fetched in 20 km pieces along the route, nearest first, and each piece shows up on the dash as soon as it arrives. One request for the whole route used to time out on long trips, so they got no limits at all. A piece that fails is retried on its own, and a reroute only fetches the new stretch. Thanks to Eduardo for the suggestion.</li>
+        <li><strong>Fixed:</strong> with the phone mounted sideways or upside down, the map and the arrow on the dash turned 90° or 180° the wrong way when standing or riding slowly (where the map follows the compass). The compass now follows how the phone sits in its mount. Thanks to renansalenave for the report.</li>
+        <li><strong>Fixed:</strong> road and place names in non-Latin scripts (Hindi, Thai, Russian, Greek…) were blank on the dash, whose font only has Latin letters. They are now spelled out in Latin letters, so “दिल्ली” shows as “dilli”.</li>
+      </ul>
+      <h4>🗺️ Map</h4>
+      <ul>
+        <li><strong>Sharper map in free ride.</strong> In free ride, on a detour and right after a reroute the dash showed a blown-up, blurry map; it now uses the same detailed map as navigation, and the light map has a touch more contrast. Thanks to hell113399-dot for the report.</li>
+        <li><strong>Fixed:</strong> with the phone locked in navigation, the automatic switch to the dark map at dusk waited until you unlocked the phone.</li>
+        <li>The OpenStreetMap credit moved from the corner of the dash map to Settings → Map.</li>
+        <li><strong>Fixed:</strong> the zoom buttons did nothing while standing still: the dash showed + / −, but the map didn’t move until the phone reported a speed again.</li>
+      </ul>
+      <h4>🌦️ Weather</h4>
+      <ul>
+        <li><strong>Fixed:</strong> the weather pill (“Rain 10 km”) stayed on the dash after you stopped navigating and started a free ride, where “ahead” means nothing. It is now cleared on Stop, on arrival and when a free ride starts.</li>
+      </ul>
+      <h4>🔒 Dash link</h4>
+      <ul>
+        <li><strong>Fixed:</strong> the app now ignores packets from other devices on the bike’s Wi-Fi (a basic check). Thanks to Eduardo for spotting it.</li>
+      </ul>
+      </article>
+      <article class="ver" aria-labelledby="v1-0-5">
+        <h3 id="v1-0-5">1.0.5</h3>
+        <p class="when">TestFlight 21 Nov 2026 · App Store 29 Nov 2026</p>
+      <p>Shortcuts, a home-screen widget, a sturdier dash link and a way to support the app.</p>
+      <h4>✨ New</h4>
+      <ul>
+        <li><strong>Shortcuts and Siri.</strong> Actions to start a free ride, navigate to a favorite, a saved route or a place, stop the ride and read the ride status. A running navigation can be redirected in the background. An automation can start the free ride as soon as the phone joins the bike’s Wi-Fi.</li>
+        <li><strong>Quick Ride widget.</strong> Home-screen buttons for Home, Work, Free Ride and Fuel (the nearest fuel station within 20 km).</li>
+        <li><strong>Support the app.</strong> Settings → Support offers optional one-off tips. They unlock nothing; every feature stays free.</li>
+        <li><strong>Turn arrow on the route line.</strong> The upcoming turn is drawn on the route in white, like in Google Maps, at the same size in town and at highway zoom.</li>
+      </ul>
+      <h4>🧭 Navigation</h4>
+      <ul>
+        <li><strong>Fixed:</strong> after leaving the route, the reroute often led straight back the way you came. It now prefers a route that carries on in your direction of travel. If none exists, the dash says U-turn and you get a fresh try sooner.</li>
+        <li><strong>Fixed:</strong> a stop removed from the dash menu was still drawn on the dash, and the route kept leading to it for several seconds. It is dropped at once and the route is recalculated from where you are.</li>
+        <li><strong>Fixed:</strong> a route shared from Google Maps no longer shows a stale pin on its first stop, and waits briefly for a GPS fix so that a first stop right where you stand is dropped.</li>
+        <li><strong>Fixed:</strong> the map preview of a saved route now updates when you edit its points.</li>
+      </ul>
+      <h4>🔌 Connection</h4>
+      <ul>
+        <li>Short Wi-Fi blips between the phone and the dash no longer end the session at once: the app waits a few seconds and drops the link only if it is really gone. The debug log now names the reason for every drop.</li>
+        <li>The look-ahead maneuver (the second turn on the dash) is now sent exactly like the real phone does, so the dash draws it reliably, and it is cleared when it no longer applies.</li>
+      </ul>
+      <h4>🧰 Diagnostics</h4>
+      <ul>
+        <li><strong>Export log</strong> (Settings → Diagnostics) now works and is available in TestFlight builds, so testers can send a log of a problem ride. It is hidden in the App Store build.</li>
+      </ul>
+      </article>
+      <article class="ver" aria-labelledby="v1-0-4">
+        <h3 id="v1-0-4">1.0.4</h3>
+        <p class="when">TestFlight 17 Oct 2026 · App Store 2 Nov 2026</p>
+      <p>Ride history, editing the route mid-ride, a steadier dash picture and a sturdier bike connection.</p>
+      <h4>🕘 Ride history</h4>
+      <ul>
+        <li><strong>Every ride of the last 30 days</strong> is kept, with its map, distance, moving time and average speed. Save it as a route or export it as GPX.</li>
+        <li><strong>Fixed:</strong> standing still with poor GPS (garage, under a roof) no longer adds distance.</li>
+      </ul>
+      <h4>🧭 Planning &amp; navigation</h4>
+      <ul>
+        <li><strong>Edit the route while navigating:</strong> add, remove or reorder stops without stopping the ride. The stream, ride stats and dash stay up.</li>
+        <li>Save a planned route straight from the planner, and add a stop to a saved route from its detail view.</li>
+        <li><strong>Fixed:</strong> the dash and the Lock Screen Live Activity said “Free ride” during navigation; they now show your destination.</li>
+      </ul>
+      <h4>📺 Dash picture</h4>
+      <ul>
+        <li>The stream now runs at 4 fps with a keyframe every second, matching the stock app. The picture no longer freezes or breaks into fragments.</li>
+        <li>GPS runs in car-navigation mode while riding, so fewer fixes are missed and the map jumps less.</li>
+        <li>Overlay text has a solid backdrop, stays inside the dash’s round visible area and is no longer clipped.</li>
+        <li><strong>Fixed:</strong> a blurry map after a manual zoom-out at highway speed, and “You’ve arrived” drawn upside down.</li>
+      </ul>
+      <h4>🔌 Connection</h4>
+      <ul>
+        <li>If iOS stays on another Wi-Fi, the app tells you to join the bike’s network in Settings.</li>
+        <li>A dash that stops answering while the link looks fine is detected and reconnected; a link that keeps dropping no longer retries forever; start, stop and reconnect races are closed.</li>
+      </ul>
+      <h4>🛡️ Ride safety</h4>
+      <ul>
+        <li>Stopping a ride needs a 1-second hold, so a gloved tap or a bump of the mount can’t end it. Cancelling an unsaved plan asks first.</li>
+      </ul>
+      <h4>✨ Settings</h4>
+      <ul>
+        <li>Rename a saved bike. Demo mode now previews the real round dash.</li>
+      </ul>
+      </article>
+      <h3 class="earlier">Earlier beta builds</h3>
+      <p class="rel-intro">These only ever existed in TestFlight, before the first App Store release.</p>
+      <article class="ver old" aria-labelledby="v1-0-3">
+        <h3 id="v1-0-3">1.0.3</h3>
+        <p class="when">Builds 1–7, 2 Sep – 28 Sep 2026. Replaced by 1.0.4; never on the App Store.</p>
+      <p>Stability: the map, the connection and the locked screen.</p>
+      <h4>🗺️ Map &amp; ride</h4>
+      <ul>
+        <li><strong>Fixed:</strong> the map going blank for 10–30 seconds, a mid-ride crash, and a blank map on the “While Using” location permission.</li>
+        <li>The dash keeps the link with the screen locked on “While Using”, so “Always” is no longer needed.</li>
+        <li>Free ride now shows posted speed limits and speed cameras. Heavier work runs off the main thread.</li>
+      </ul>
+      <h4>📷 Alerts</h4>
+      <ul>
+        <li>Average-speed sections get a panel with your average, a progress bar and the distance left.</li>
+        <li>The weather pill adds <strong>Frost risk</strong>, <strong>Ice</strong> and <strong>Crosswind</strong>.</li>
+      </ul>
+      <h4>🔌 Connection</h4>
+      <ul>
+        <li>A fresh connect retries through the dash’s boot delay, reconnects wait for the Wi-Fi address, and “Dash not responding — try the ignition” replaces an endless “Reconnecting…”.</li>
+        <li>Joining the wrong Wi-Fi is detected straight away. About shows the build number.</li>
+      </ul>
+      </article>
+      <article class="ver old" aria-labelledby="v1-0-2">
+        <h3 id="v1-0-2">1.0.2</h3>
+        <p class="when">21 Aug 2026. Never on the App Store.</p>
+      <h4>🎯 Arrival</h4>
+      <ul>
+        <li>Riding past a roadside destination counts as arrival, short trips and a destination you already stand on register, and the dash keeps the live map with a centred “You’ve arrived” card.</li>
+      </ul>
+      </article>
+      <article class="ver old" aria-labelledby="v1-0-1">
+        <h3 id="v1-0-1">1.0.1</h3>
+        <p class="when">16 Aug 2026. Never on the App Store.</p>
+      <h4>✨ New</h4>
+      <ul>
+        <li>Voice alert when approaching a speed camera; in free ride, nearby cameras are shown silently on the map.</li>
+      </ul>
+      <h4>🐛 Fixed</h4>
+      <ul>
+        <li>No more black map at route start on a weak connection, no dash timeout without connectivity, a crash when typing quickly in search, and Wi-Fi name validation.</li>
+      </ul>
+      </article>
+      <article class="ver old" aria-labelledby="v1-0">
+        <h3 id="v1-0">1.0</h3>
+        <p class="when">14 Aug 2026. Never on the App Store.</p>
+      <p>First release: native iOS navigation streamed to the Royal Enfield Tripper dash over Wi-Fi.</p>
+      </article>
+    </section>
+  </div>
+</div>
+</main>
+
+<footer class="foot">
+  <div class="wrap">
+    <div class="row">
+      <a class="brand" href="../"><img src="../logo-96.png" alt="" width="38" height="38" loading="lazy"><span>TripperDash++</span></a>
+      <ul>
+        <li><a href="../">Home</a></li>
+        <li><a href="../changelog">Changelog</a></li>
+        <li><a href="../donate">Donate</a></li>
+        <li><a href="../privacy.html">Privacy</a></li>
+        <li><a href="https://apps.apple.com/app/id6801485851">App Store</a></li>
+        <li><a href="https://testflight.apple.com/join/QxnDKhMT">TestFlight beta</a></li>
+      </ul>
+    </div>
+    <p class="legal">TripperDash++ is an independent app and is not affiliated with, endorsed by, or sponsored by Royal Enfield. "Royal Enfield" and "Tripper" are trademarks of their respective owners.</p>
+  </div>
+</footer>
+</body>
+</html>

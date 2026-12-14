@@ -1,0 +1,138 @@
+name: iOS build
+
+# Build + unit-test sanity check on every push. The app is a
+# UIKit/MapKit/VideoToolbox iOS target, so it must build on a macOS runner
+# with Xcode — it cannot be built on Linux. No code signing (simulator).
+#
+# The pure ride-logic (weather-along-route sampling/classification,
+# distance formatting) is covered by the TripperDashPPTests unit-test
+# target (Swift Testing). Unit tests need a CONCRETE simulator destination
+# (a generic destination builds but cannot `test`), so we resolve one
+# available iPhone simulator and run `xcodebuild test` against it.
+#
+# Only `push` is wired up (not `pull_request`): a push run's check is
+# attached to the head commit, so it already surfaces on any PR for that
+# commit — adding a pull_request trigger would just double-run the same
+# SHA and burn macOS minutes.
+
+on:
+  workflow_dispatch:
+  push:
+    # Website and docs changes can't break the app: no macOS build for them.
+    # (No Swift test reads these files; the fake_dash pytest has its own filter.)
+    paths-ignore:
+      - "website/**"
+      - "docs/**"
+      - "**/*.md"
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: xcodebuild test (iOS Simulator)
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+
+    env:
+      PROJECT: TripperDashPP/TripperDashPP.xcodeproj
+      SCHEME: TripperDashPP
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Select latest stable Xcode
+        run: |
+          # Exclude betas / release candidates, which the runner image may
+          # also carry and which `sort -V` would otherwise rank highest.
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -viE 'beta|release_candidate|_rc' | sort -V | tail -1)/Contents/Developer"
+          xcodebuild -version
+          swift --version
+
+      - name: Resolve a concrete iOS Simulator destination
+        id: dest
+        run: |
+          # `xcodebuild test` (unlike `build`) needs a CONCRETE destination,
+          # not `generic/platform=iOS Simulator`. Pick the newest available
+          # iPhone simulator by id so we don't pin a name the runner image
+          # might drop.
+          UDID=$(xcrun simctl list devices available -j \
+            | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; \
+                 devs=[x for r in d.values() for x in r if 'iPhone' in x['name']]; \
+                 print(devs[-1]['udid'] if devs else '')")
+          if [ -z "$UDID" ]; then echo "No iPhone simulator available" >&2; exit 1; fi
+          echo "Using simulator $UDID"
+          echo "destination=platform=iOS Simulator,id=$UDID" >> "$GITHUB_OUTPUT"
+
+      - name: Build & test
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Debug \
+            -destination "${{ steps.dest.outputs.destination }}" \
+            -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+  build-sideload-ipa:
+    name: Build unsigned IPA (Free Apple ID sideload)
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+
+    env:
+      PROJECT: TripperDashPP/TripperDashPP.xcodeproj
+      SCHEME: TripperDashPP
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Select latest stable Xcode
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -viE 'beta|release_candidate|_rc' | sort -V | tail -1)/Contents/Developer"
+          xcodebuild -version
+
+      - name: Build Release .app for real iPhone (no paid entitlements)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS=""
+
+      - name: Package AltaRota-sideload.ipa (1 App ID, Free Apple ID safe)
+        run: |
+          APP_PATH="$RUNNER_TEMP/dd/Build/Products/Release-iphoneos/TripperDashPP.app"
+          test -d "$APP_PATH"
+          STAGE="$RUNNER_TEMP/ipa_stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/Payload"
+          cp -R "$APP_PATH" "$STAGE/Payload/TripperDashPP.app"
+          # Remove optional app extensions (Share & Widgets) so Free Apple ID
+          # sideloading only consumes 1 of the 3 allowed App IDs and never fails
+          # on WidgetKit/extension provisioning.
+          rm -rf "$STAGE/Payload/TripperDashPP.app/PlugIns"
+          rm -rf "$STAGE/Payload/TripperDashPP.app/_CodeSignature"
+          rm -f "$STAGE/Payload/TripperDashPP.app/embedded.mobileprovision"
+          (cd "$STAGE" && zip -qry "$GITHUB_WORKSPACE/AltaRota-sideload.ipa" Payload)
+          ls -lh "$GITHUB_WORKSPACE/AltaRota-sideload.ipa"
+
+      - name: Upload sideload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AltaRota-sideload-ipa
+          path: AltaRota-sideload.ipa
+          retention-days: 14

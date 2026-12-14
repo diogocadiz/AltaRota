@@ -1,0 +1,1586 @@
+//
+//  SpeedCameraAnnouncerTests.swift
+//  TripperDashPPTests
+//
+//  Tests the "when to speak" decision logic of `SpeedCameraAnnouncer.swift`:
+//  a camera fires once when the rider enters the warning radius AND it is
+//  ahead (by heading cone, or along the route polyline when there is
+//  one), never fires for a camera behind the rider or on a parallel road,
+//  never repeats, and resets cleanly. Also covers the average-speed
+//  section tracker and Overpass section/device decoding, the section-end
+//  camera filter, camera-data merging / bbox coverage, and the
+//  `SpeedLimitWarner` ("Speed limit N") episode rules. Pure value types,
+//  run headless (no CoreLocation).
+//
+//  Geometry note: 0.001° of latitude ≈ 111 m; 0.001° of longitude at
+//  ~50°N ≈ 71 m. The fixtures below sit a rider at (50.0, 14.0) and place
+//  cameras due north/south at known offsets so distance and bearing are
+//  predictable.
+//
+
+import CoreLocation
+import Foundation
+import Testing
+@testable import TripperDashPP
+
+struct SpeedCameraAnnouncerTests {
+
+    private typealias Target = SpeedCameraAnnouncer.Target
+
+    // A camera ~222 m due north of the rider (0.002° lat). Well inside the
+    // 400 m radius, bearing 0° (north).
+    private let camNorth = Target(id: 1, latitude: 50.002, longitude: 14.0)
+    // A camera ~222 m due south of the rider. Bearing 180°.
+    private let camSouth = Target(id: 2, latitude: 49.998, longitude: 14.0)
+    // A camera ~1.1 km due north — outside the warning radius.
+    private let camFarNorth = Target(id: 3, latitude: 50.010, longitude: 14.0)
+
+    private let riderLat = 50.0
+    private let riderLon = 14.0
+
+    @Test func firesOnceWhenAheadAndClose() {
+        var a = SpeedCameraAnnouncer()
+        // Heading north (0°), camera due north and close → fire.
+        let hit = a.onTick(riderLat: riderLat, riderLon: riderLon,
+                           headingDegrees: 0, cameras: [camNorth])
+        #expect(hit?.id == 1)
+        // Same tick data again → already fired, silence.
+        let again = a.onTick(riderLat: riderLat, riderLon: riderLon,
+                            headingDegrees: 0, cameras: [camNorth])
+        #expect(again == nil)
+    }
+
+    @Test func doesNotFireForCameraBehind() {
+        var a = SpeedCameraAnnouncer()
+        // Heading north (0°) but the camera is due south (bearing 180°) —
+        // behind the rider, already passed → no warning.
+        let hit = a.onTick(riderLat: riderLat, riderLon: riderLon,
+                          headingDegrees: 0, cameras: [camSouth])
+        #expect(hit == nil)
+    }
+
+    @Test func doesNotFireBeyondRadius() {
+        var a = SpeedCameraAnnouncer()
+        // Camera is ahead (north, heading north) but ~1.1 km away → silent.
+        let hit = a.onTick(riderLat: riderLat, riderLon: riderLon,
+                          headingDegrees: 0, cameras: [camFarNorth])
+        #expect(hit == nil)
+    }
+
+    @Test func unknownHeadingFallsBackToProximity() {
+        var a = SpeedCameraAnnouncer()
+        // course = -1 (stationary / unknown). Ahead-check is skipped, so a
+        // close camera in ANY direction warns. The south camera is close.
+        let hit = a.onTick(riderLat: riderLat, riderLon: riderLon,
+                          headingDegrees: -1, cameras: [camSouth])
+        #expect(hit?.id == 2)
+    }
+
+    @Test func picksNearestWhenSeveralQualify() {
+        var a = SpeedCameraAnnouncer()
+        // Two cameras ahead (both north, heading north): one at 222 m, one
+        // that is nearer. The nearest must be chosen first.
+        let nearer = Target(id: 10, latitude: 50.001, longitude: 14.0)  // ~111 m
+        let farther = camNorth                                          // ~222 m
+        let hit = a.onTick(riderLat: riderLat, riderLon: riderLon,
+                          headingDegrees: 0, cameras: [farther, nearer])
+        #expect(hit?.id == 10)
+        // Next tick the nearer one is already fired; the farther one is still
+        // ahead and close → now it fires.
+        let hit2 = a.onTick(riderLat: riderLat, riderLon: riderLon,
+                           headingDegrees: 0, cameras: [farther, nearer])
+        #expect(hit2?.id == 1)
+    }
+
+    @Test func resetRearmsFiredCameras() {
+        var a = SpeedCameraAnnouncer()
+        #expect(a.onTick(riderLat: riderLat, riderLon: riderLon,
+                        headingDegrees: 0, cameras: [camNorth])?.id == 1)
+        // Already fired → silent.
+        #expect(a.onTick(riderLat: riderLat, riderLon: riderLon,
+                        headingDegrees: 0, cameras: [camNorth]) == nil)
+        a.reset()
+        // After reset the same camera warns again (re-ride of the road).
+        #expect(a.onTick(riderLat: riderLat, riderLon: riderLon,
+                        headingDegrees: 0, cameras: [camNorth])?.id == 1)
+    }
+
+    @Test func emptyCamerasAndBadFixAreSafe() {
+        var a = SpeedCameraAnnouncer()
+        #expect(a.onTick(riderLat: riderLat, riderLon: riderLon,
+                        headingDegrees: 0, cameras: []) == nil)
+        // Non-finite rider fix → nil, no crash.
+        #expect(a.onTick(riderLat: .nan, riderLon: riderLon,
+                        headingDegrees: 0, cameras: [camNorth]) == nil)
+    }
+
+    // MARK: - Geometry helpers
+
+    @Test func haversineKnownDistance() {
+        // ~222 m for 0.002° latitude at this latitude band.
+        let d = SpeedCameraAnnouncer.haversineMeters(
+            lat1: 50.0, lon1: 14.0, lat2: 50.002, lon2: 14.0)
+        #expect(d > 210 && d < 235)
+    }
+
+    @Test func bearingDueNorthIsZero() {
+        let b = SpeedCameraAnnouncer.bearingDegrees(
+            lat1: 50.0, lon1: 14.0, lat2: 50.002, lon2: 14.0)
+        #expect(b < 1 || b > 359)
+    }
+
+    @Test func angularDifferenceWraps() {
+        #expect(SpeedCameraAnnouncer.angularDifference(350, 10) == 20)
+        #expect(SpeedCameraAnnouncer.angularDifference(0, 180) == 180)
+        #expect(SpeedCameraAnnouncer.angularDifference(90, 90) == 0)
+    }
+
+    // MARK: - Along-route (sharp-bend fix)
+
+    // A hairpin route: north up lon 14.0000 to 50.004, then back south down
+    // a leg ~43 m east. A camera on the second leg is only a few hundred
+    // metres ahead along the road.
+    private let hairpin: [(lat: Double, lon: Double)] = [
+        (50.0000, 14.0000),
+        (50.0040, 14.0000),
+        (50.0000, 14.0006),
+    ]
+
+    @Test func alongRouteFiresForCameraPastSharpBend() {
+        var a = SpeedCameraAnnouncer()
+        // Rider heading NORTH near the start of leg 1.
+        let rider = (lat: 50.0010, lon: 14.0000)
+        // Camera on leg 2 at 50.0035 — ~280 m straight-line (bearing ~9°).
+        // Along the road it's ~393 m ahead (inside the 400 m warn radius)
+        // → must fire.
+        let cam = Target(id: 100, latitude: 50.0035, longitude: 14.0006)
+        let hit = a.onTickAlongRoute(
+            riderLat: rider.lat, riderLon: rider.lon,
+            routeAhead: hairpin, headingDegrees: 0, cameras: [cam])
+        #expect(hit?.id == 100)
+        // Fires once.
+        let again = a.onTickAlongRoute(
+            riderLat: rider.lat, riderLon: rider.lon,
+            routeAhead: hairpin, headingDegrees: 0, cameras: [cam])
+        #expect(again == nil)
+    }
+
+    @Test func alongRouteDoesNotFireForCameraBehindOnRoute() {
+        var a = SpeedCameraAnnouncer()
+        // Straight north line; rider well up it, camera further back.
+        let route: [(lat: Double, lon: Double)] = [(50.000, 14.0), (50.010, 14.0)]
+        let cam = Target(id: 101, latitude: 50.002, longitude: 14.0)
+        let hit = a.onTickAlongRoute(
+            riderLat: 50.006, riderLon: 14.0,
+            routeAhead: route, headingDegrees: 0, cameras: [cam])
+        #expect(hit == nil)
+    }
+
+    @Test func alongRouteRespectsWarnRadius() {
+        var a = SpeedCameraAnnouncer()
+        let route: [(lat: Double, lon: Double)] = [(50.000, 14.0), (50.020, 14.0)]
+        // Camera ~1.1 km ahead along the road (0.010° ≈ 1113 m) → beyond the
+        // 400 m warn radius → silent.
+        let cam = Target(id: 102, latitude: 50.010, longitude: 14.0)
+        let hit = a.onTickAlongRoute(
+            riderLat: 50.000, riderLon: 14.0,
+            routeAhead: route, headingDegrees: 0, cameras: [cam])
+        #expect(hit == nil)
+        // A closer camera (~334 m ahead) fires.
+        let near = Target(id: 103, latitude: 50.003, longitude: 14.0)
+        let hit2 = a.onTickAlongRoute(
+            riderLat: 50.000, riderLon: 14.0,
+            routeAhead: route, headingDegrees: 0, cameras: [near])
+        #expect(hit2?.id == 103)
+    }
+
+    @Test func alongRouteFallsBackToConeWithoutPolyline() {
+        var a = SpeedCameraAnnouncer()
+        // Empty polyline → fall back to the cone logic: north camera, heading
+        // north, close → fires exactly like the classic path.
+        let hit = a.onTickAlongRoute(
+            riderLat: riderLat, riderLon: riderLon,
+            routeAhead: [], headingDegrees: 0, cameras: [camNorth])
+        #expect(hit?.id == 1)
+        // And a behind camera still doesn't (cone rejects south).
+        var b = SpeedCameraAnnouncer()
+        let miss = b.onTickAlongRoute(
+            riderLat: riderLat, riderLon: riderLon,
+            routeAhead: [], headingDegrees: 0, cameras: [camSouth])
+        #expect(miss == nil)
+    }
+
+    @Test func alongRouteRejectsParallelRoadCamera() {
+        var a = SpeedCameraAnnouncer()
+        let route: [(lat: Double, lon: Double)] = [(50.000, 14.0), (50.010, 14.0)]
+        // Camera ~350 m east of the route (parallel road) → lateral gate
+        // rejects it even though it's "ahead" in latitude.
+        let cam = Target(id: 104, latitude: 50.004, longitude: 14.005)
+        let hit = a.onTickAlongRoute(
+            riderLat: 50.001, riderLon: 14.0,
+            routeAhead: route, headingDegrees: 0, cameras: [cam])
+        #expect(hit == nil)
+    }
+
+    // MARK: - Average-speed sections
+
+    /// Straight route due north along lon 14.0, a vertex every 0.001° lat
+    /// (~111 m). Section `from` 50.010 → `to` 50.020 (~1.11 km), its nodes
+    /// ~21 m off the line like real carriageway nodes. The opposite
+    /// carriageway's relation runs the other way and must never engage.
+    private let route = (0...30).map { (lat: 50.0 + Double($0) * 0.001, lon: 14.0) }
+    private let northbound = SpeedSection(id: 10, fromLat: 50.010, fromLon: 14.0003,
+                                          toLat: 50.020, toLon: 14.0003, maxspeedKmh: 80)
+    private let southbound = SpeedSection(id: 11, fromLat: 50.020, fromLon: 13.9997,
+                                          toLat: 50.010, toLon: 13.9997, maxspeedKmh: 80)
+
+    /// Ride the route at a constant 20 m/s (72 km/h), 1 Hz, returning the
+    /// per-tick readings.
+    private func rideThrough(_ sections: [SpeedSection]) -> [SpeedSectionTracker.Reading?] {
+        var tracker = SpeedSectionTracker()
+        let t0 = Date(timeIntervalSince1970: 0)
+        var readings: [SpeedSectionTracker.Reading?] = []
+        for t in 0..<160 {
+            let lat = 50.0005 + 20.0 / 111_195.0 * Double(t)
+            guard lat < 50.029 else { break }
+            let seg = Int((lat - 50.0) / 0.001)
+            readings.append(tracker.onTick(
+                riderLat: lat, riderLon: 14.0,
+                time: t0.addingTimeInterval(Double(t)),
+                routeAhead: Array(route[seg...]),
+                sections: sections))
+        }
+        return readings
+    }
+
+    @Test func sectionAverageMatchesSteadySpeed() {
+        let inside = rideThrough([northbound]).compactMap { $0 }
+        // ~1.11 km at 20 m/s ≈ 55 ticks inside, then the panel goes away.
+        #expect(inside.count > 50 && inside.count < 60)
+        #expect(inside.first?.averageKmh == nil)          // first seconds: no figure yet
+        #expect(inside.first?.limitKmh == 80)
+        let averages = inside.compactMap(\.averageKmh)
+        #expect(!averages.isEmpty)
+        #expect(averages.allSatisfy { abs($0 - 72) < 2 })
+        #expect(inside.last!.remainingMeters < 30)
+        #expect(abs(inside.first!.lengthMeters - 1_112) < 15)
+    }
+
+    @Test func sectionPanelHidesAfterTheEndPoint() {
+        let readings = rideThrough([northbound])
+        let lastInside = readings.lastIndex { $0 != nil }!
+        #expect(readings[(lastInside + 1)...].allSatisfy { $0 == nil })
+    }
+
+    @Test func oppositeCarriagewaySectionNeverEngages() {
+        #expect(rideThrough([southbound]).allSatisfy { $0 == nil })
+    }
+
+    @Test func sectionsNeedFromAndToRoles() throws {
+        let json = """
+        {"elements":[
+          {"type":"node","id":1,"lat":50.0,"lon":14.0,"tags":{"highway":"speed_camera"}},
+          {"type":"relation","id":7,"tags":{"maxspeed":"50"},
+           "members":[{"type":"node","ref":2,"role":"from"},{"type":"node","ref":3,"role":"to"}]},
+          {"type":"relation","id":8,
+           "members":[{"type":"node","ref":2,"role":""},{"type":"node","ref":3,"role":""}]},
+          {"type":"node","id":2,"lat":50.01,"lon":14.0},
+          {"type":"node","id":3,"lat":50.02,"lon":14.0}
+        ]}
+        """
+        let elements = try JSONDecoder()
+            .decode(SpeedCameraService.OverpassResponse.self, from: Data(json.utf8)).elements
+        let sections = SpeedCameraService.makeSections(elements)
+        #expect(sections.map(\.id) == [7])
+        #expect(sections.first?.maxspeedKmh == 50)
+        #expect(sections.first?.toLat == 50.02)
+        // Bare from/to nodes are not cameras.
+        #expect(SpeedCameraService.makeCameras(elements).map(\.id) == [1])
+    }
+
+    @Test func sectionDevicesBecomeSectionCameras() throws {
+        // Shape of the Nove Ouholice II/608 section: no highway=speed_camera
+        // node, only man_made=surveillance devices on the relation. Node 5 is
+        // also a tagged camera and must not be emitted twice.
+        let json = """
+        {"elements":[
+          {"type":"node","id":5,"lat":50.1,"lon":14.1,"tags":{"highway":"speed_camera"}},
+          {"type":"relation","id":7,"tags":{"maxspeed":"50"},
+           "members":[{"type":"node","ref":2,"role":"from"},{"type":"node","ref":4,"role":"device"},
+                      {"type":"node","ref":5,"role":"device"},{"type":"node","ref":3,"role":"to"}]},
+          {"type":"node","id":2,"lat":50.01,"lon":14.0},
+          {"type":"node","id":3,"lat":50.02,"lon":14.0},
+          {"type":"node","id":4,"lat":50.011,"lon":14.0},
+          {"type":"node","id":5,"lat":50.1,"lon":14.1}
+        ]}
+        """
+        let elements = try JSONDecoder()
+            .decode(SpeedCameraService.OverpassResponse.self, from: Data(json.utf8)).elements
+        let cams = SpeedCameraService.makeCameras(elements)
+        #expect(cams.map(\.id) == [5, 4])
+        #expect(cams.allSatisfy { $0.isSection && $0.maxspeedKmh == 50 })
+    }
+
+    @Test func sharedDeviceKeepsKnownLimitAndLimitlessDeviceStays() throws {
+        let json = """
+        {"elements":[
+          {"type":"relation","id":7,"tags":{"maxspeed":"50"},
+           "members":[{"type":"node","ref":4,"role":"device"}]},
+          {"type":"relation","id":8,
+           "members":[{"type":"node","ref":4,"role":"device"},{"type":"node","ref":6,"role":"device"}]},
+          {"type":"node","id":4,"lat":50.011,"lon":14.0},
+          {"type":"node","id":6,"lat":50.012,"lon":14.0}
+        ]}
+        """
+        let elements = try JSONDecoder()
+            .decode(SpeedCameraService.OverpassResponse.self, from: Data(json.utf8)).elements
+        let cams = SpeedCameraService.makeCameras(elements)
+        #expect(cams.map(\.id) == [4, 6])
+        #expect(cams.map(\.maxspeedKmh) == [50, nil])
+    }
+
+    /// Short (~333 m, under the 400 m warn radius) two-way section with a
+    /// device at each end, shared by both relations like II/608: only the
+    /// start camera may be announced, never the end one.
+    @Test func sectionEndCameraIsNotAnnounced() {
+        let north = SpeedSection(id: 20, fromLat: 50.010, fromLon: 14.0003,
+                                 toLat: 50.013, toLon: 14.0003, maxspeedKmh: 50)
+        let south = SpeedSection(id: 21, fromLat: 50.013, fromLon: 14.0003,
+                                 toLat: 50.010, toLon: 14.0003, maxspeedKmh: 50)
+        let startCam = Target(id: 1, latitude: 50.010, longitude: 14.0003)
+        let endCam = Target(id: 2, latitude: 50.013, longitude: 14.0003)
+        var tracker = SpeedSectionTracker()
+        var announcer = SpeedCameraAnnouncer()
+        var fired: [Int64] = []
+        let t0 = Date(timeIntervalSince1970: 0)
+        for t in 0..<160 {
+            let lat = 50.0005 + 20.0 / 111_195.0 * Double(t)
+            guard lat < 50.029 else { break }
+            let ahead = Array(route[Int((lat - 50.0) / 0.001)...])
+            _ = tracker.onTick(riderLat: lat, riderLon: 14.0,
+                               time: t0.addingTimeInterval(Double(t)),
+                               routeAhead: ahead, sections: [north, south])
+            let targets = SpeedCameraAnnouncer.excludingSectionEnds(
+                [startCam, endCam], ends: tracker.endPoints)
+            if let hit = announcer.onTickAlongRoute(riderLat: lat, riderLon: 14.0,
+                                                    routeAhead: ahead, headingDegrees: 0,
+                                                    cameras: targets) {
+                fired.append(hit.id)
+            }
+        }
+        #expect(fired == [1])
+    }
+
+    @Test func rerouteFetchMergesWithoutDuplicates() {
+        let a = SpeedCameraData(cameras: [], sections: [northbound])
+        let b = SpeedCameraData(cameras: [], sections: [northbound, southbound])
+        #expect(a.merged(with: b).sections.map(\.id) == [10, 11])
+    }
+
+    @Test func coverageContainsOnlyRoutesInsideIt() {
+        let covered = SpeedCameraService.BBox(south: 50.0, west: 14.0, north: 50.1, east: 14.1)
+        #expect(covered.contains(.init(south: 50.02, west: 14.02, north: 50.08, east: 14.08)))
+        #expect(!covered.contains(.init(south: 50.02, west: 14.02, north: 50.2, east: 14.08)))
+    }
+}
+
+/// Road hazards: OSM tags → kind, Overpass decode, matching to the route,
+/// and when `RoadHazardAnnouncer` speaks (distances, cluster, town rule,
+/// MapKit railroad step). Route: straight north from (50.0, 14.0), so
+/// 0.001° lat ≈ 111 m ahead and 0.0001° lon ≈ 7.2 m sideways.
+struct RoadHazardTests {
+
+    private let route: [(lat: Double, lon: Double)] = [(50.0, 14.0), (50.02, 14.0)]
+    private func bump(_ id: Int64, _ dLat: Double, _ dLon: Double = 0) -> RoadHazard {
+        RoadHazard(id: id, lat: 50.0 + dLat, lon: 14.0 + dLon, kind: .bump)
+    }
+
+    @Test func longRouteFetchesHazardsPerPiece() {
+        // ~110 km north-east from (50.0, 14.0), 1 km steps (five 20 km
+        // pieces and a 10 km tail): its whole box (~80×81 km) is over the
+        // cap; the pieces are each under it.
+        let long = (0...110).map { CLLocationCoordinate2D(latitude: 50 + Double($0) * 0.0064,
+                                                          longitude: 14 + Double($0) * 0.01) }
+        #expect(SpeedCameraService.boundingBox(of: long, bufferMeters: SpeedCameraService.corridorBufferMeters)
+            .areaKm2 > SpeedCameraService.hazardMaxBoxKm2)
+        let boxes = SpeedCameraService.hazardPieces(of: long)
+        #expect(boxes.count >= 4)
+        #expect(boxes.allSatisfy { $0.areaKm2 <= SpeedCameraService.hazardMaxBoxKm2 })
+        // The whole route is covered, the end included.
+        #expect(long.allSatisfy { p in boxes.contains {
+            $0.south <= p.latitude && p.latitude <= $0.north && $0.west <= p.longitude && p.longitude <= $0.east
+        } })
+
+        // Claimed: the same route fetches nothing again; a reroute that
+        // leaves it 30 km in for a parallel road 10 km east fetches only
+        // the new road's pieces.
+        #expect(SpeedCameraService.hazardPieces(of: long, notIn: boxes).isEmpty)
+        let reroute = long.prefix(31) + (0...40).map { CLLocationCoordinate2D(latitude: 50.192 + Double($0) * 0.0064,
+                                                                           longitude: 14.44 + Double($0) * 0.01) }
+        let fresh = SpeedCameraService.hazardPieces(of: Array(reroute), notIn: boxes)
+        #expect(!fresh.isEmpty && fresh.count < SpeedCameraService.hazardPieces(of: Array(reroute)).count)
+    }
+
+    @Test func tagsToKind() {
+        for v in ["bump", "hump", "table", "cushion", "mini_bumps", "dip", "double_dip"] {
+            #expect(RoadHazard.kind(tags: ["traffic_calming": v]) == .bump, "\(v)")
+        }
+        for v in ["chicane", "choker", "island", "rumble_strip", "painted_table", "yes"] {
+            #expect(RoadHazard.kind(tags: ["traffic_calming": v]) == nil, "\(v)")
+        }
+        #expect(RoadHazard.kind(tags: ["railway": "level_crossing"]) == .levelCrossing)
+        #expect(RoadHazard.kind(tags: ["railway": "crossing"]) == nil)              // path–rail
+        #expect(RoadHazard.kind(tags: ["railway": "tram_level_crossing"]) == nil)
+        #expect(RoadHazard.kind(tags: ["ford": "yes"]) == .ford)
+        #expect(RoadHazard.kind(tags: ["ford": "stepping_stones"]) == nil)
+        #expect(RoadHazard.kind(tags: ["highway": "speed_camera"]) == nil)
+    }
+
+    @Test func overpassAnswerSplitsIntoCamerasAndHazards() throws {
+        let json = """
+        {"elements":[
+          {"type":"node","id":1,"lat":50.0,"lon":14.0,"tags":{"highway":"speed_camera"}},
+          {"type":"node","id":2,"lat":50.1,"lon":14.0,"tags":{"traffic_calming":"hump"}},
+          {"type":"node","id":3,"lat":50.2,"lon":14.0,"tags":{"traffic_calming":"chicane"}},
+          {"type":"node","id":4,"lat":50.3,"lon":14.0,"tags":{"railway":"level_crossing"}},
+          {"type":"node","id":5,"lat":50.4,"lon":14.0,"tags":{"ford":"yes","highway":"ford"}},
+          {"type":"node","id":2,"lat":50.1,"lon":14.0,"tags":{"traffic_calming":"hump"}}
+        ]}
+        """
+        let elements = try JSONDecoder()
+            .decode(SpeedCameraService.OverpassResponse.self, from: Data(json.utf8)).elements
+        let hazards = SpeedCameraService.makeHazards(elements)
+        #expect(hazards.map(\.id) == [2, 4, 5])
+        #expect(hazards.map(\.kind) == [.bump, .levelCrossing, .ford])
+        #expect(SpeedCameraService.makeCameras(elements).map(\.id) == [1])
+    }
+
+    @Test func signsTollsAndBordersFromTags() {
+        #expect(RoadHazard.kind(tags: ["hazard": "falling_rocks"]) == .warning)
+        #expect(RoadHazard.kind(tags: ["hazard": "curves"]) == nil)
+        #expect(RoadHazard.kind(tags: ["hazard": "slippery_road"]) == .warning)
+        #expect(RoadHazard.kind(tags: ["hazard": "cattle"]) == nil)
+        #expect(RoadHazard.kind(tags: ["hazard": "pothole"]) == .warning)
+        #expect(!SpeedCameraService.aroundHazardKinds.contains(.warning))
+        #expect(RoadHazard.kind(tags: ["barrier": "toll_booth"]) == .toll)
+        #expect(RoadHazard.kind(tags: ["barrier": "border_control"]) == .border)
+        #expect(RoadHazard.kind(tags: ["barrier": "gate"]) == nil)
+        let rocks = SpeedCameraService.OverpassResponse.Element(
+            type: "node", id: 9, lat: 50, lon: 14, tags: ["hazard": "landslide"], members: nil)
+        #expect(SpeedCameraService.makeHazards([rocks]).first?.sign == "landslide")
+    }
+
+    @Test func onlyHazardsOnTheRouteAreKept() {
+        let kept = RoadHazard.along(route: route, [
+            bump(1, 0.005),             // on the line
+            bump(2, 0.005, 0.00014),    // ~10 m off: same road, other lane
+            bump(5, 0.005, 0.00028),    // ~20 m off: the other carriageway
+            bump(3, 0.005, 0.00084),    // ~60 m off: the parallel street
+            bump(4, 0.03),              // past the route's end
+        ])
+        #expect(kept.map(\.id) == [1, 2])
+        #expect(RoadHazard.along(route: [], [bump(1, 0)]).isEmpty)
+    }
+
+    @Test func mergeKeepsHazardsOnce() {
+        let a = SpeedCameraData(cameras: [], sections: [], hazards: [bump(1, 0)])
+        let b = SpeedCameraData(cameras: [], sections: [], hazards: [bump(1, 0), bump(2, 0.001)])
+        #expect(a.merged(with: b).hazards.map(\.id) == [1, 2])
+    }
+
+    @Test func warnDistancesPerKind() {
+        var a = RoadHazardAnnouncer()
+        let farBump = a.onTick(riderLat: 50.0, riderLon: 14.0, routeAhead: route,
+                               hazards: [bump(1, 0.0020)])                // ~222 m
+        #expect(farBump == nil)
+        let nearBump = a.onTick(riderLat: 50.0, riderLon: 14.0, routeAhead: route,
+                                hazards: [bump(1, 0.0017)])               // ~189 m
+        #expect(nearBump?.id == 1)
+        let crossing = RoadHazard(id: 2, lat: 50.0035, lon: 14.0, kind: .levelCrossing)   // ~389 m
+        let farCrossing = RoadHazard(id: 3, lat: 50.0038, lon: 14.0, kind: .ford)          // ~423 m
+        let hit = a.onTick(riderLat: 50.0, riderLon: 14.0, routeAhead: route,
+                           hazards: [farCrossing, crossing])
+        #expect(hit?.id == 2)
+    }
+
+    @Test func parallelStreetBumpIsSilent() {
+        var a = RoadHazardAnnouncer()
+        let hit = a.onTick(riderLat: 50.0, riderLon: 14.0, routeAhead: route,
+                           hazards: [bump(1, 0.001, 0.00056)])            // ~40 m off
+        #expect(hit == nil)
+    }
+
+    /// Ride the route in 20 m steps, speaking whatever the announcer offers.
+    private func ride(_ hazards: [RoadHazard], skip: (lat: Double, lon: Double)? = nil) -> [Int64] {
+        var a = RoadHazardAnnouncer()
+        var spoken: [Int64] = []
+        for step in 0..<90 {
+            let lat = 50.0 + Double(step) * 0.00018
+            if let h = a.onTick(riderLat: lat, riderLon: 14.0, routeAhead: route,
+                                hazards: hazards, skipCrossingNear: skip) {
+                a.didSpeak(h)
+                spoken.append(h.id)
+            }
+        }
+        return spoken
+    }
+
+    @Test func seriesOfBumpsIsOneCallout() {
+        // Bumps every ~110 m: one callout for the series.
+        #expect(ride([bump(1, 0.003), bump(2, 0.004), bump(3, 0.005), bump(4, 0.006)]) == [1])
+    }
+
+    @Test func townBumpsStayQuietWithin500m() {
+        // ~250 m apart (no cluster) but inside 500 m of the last spoken one:
+        // silent; ~640 m after it: spoken again.
+        #expect(ride([bump(1, 0.001), bump(2, 0.00325), bump(3, 0.00675)]) == [1, 3])
+    }
+
+    @Test func crossingsIgnoreTheTownRuleButCluster() {
+        func crossing(_ id: Int64, _ dLat: Double) -> RoadHazard {
+            RoadHazard(id: id, lat: 50.0 + dLat, lon: 14.0, kind: .levelCrossing)
+        }
+        // ~310 m apart: two bumps would be one callout, two crossings are two.
+        #expect(ride([crossing(2, 0.003), crossing(3, 0.0058)]) == [2, 3])
+        #expect(ride([bump(2, 0.003), bump(3, 0.0058)]) == [2])
+        // A double-track crossing mapped as two nodes ~20 m apart: one.
+        #expect(ride([crossing(2, 0.003), crossing(4, 0.0032)]) == [2])
+        // A bump doesn't silence a ford (cluster is per kind).
+        let ford = RoadHazard(id: 5, lat: 50.0031, lon: 14.0, kind: .ford)
+        #expect(Set(ride([bump(1, 0.003), ford])) == [1, 5])
+    }
+
+    @Test func mapKitRailroadStepSpeaksTheCrossing() {
+        let crossing = RoadHazard(id: 2, lat: 50.003, lon: 14.0, kind: .levelCrossing)
+        #expect(ride([crossing], skip: (50.0034, 14.0)) == [])   // step node ~45 m off the OSM node
+        #expect(ride([crossing]) == [2])
+    }
+
+    @Test func busyVoiceRetriesTheSameHazard() {
+        var a = RoadHazardAnnouncer()
+        let first = a.onTick(riderLat: 50.0, riderLon: 14.0, routeAhead: route, hazards: [bump(1, 0.001)])
+        let again = a.onTick(riderLat: 50.0002, riderLon: 14.0, routeAhead: route, hazards: [bump(1, 0.001)])
+        #expect(first?.id == 1 && again?.id == 1)
+        a.didSpeak(bump(1, 0.001))
+        let after = a.onTick(riderLat: 50.0004, riderLon: 14.0, routeAhead: route, hazards: [bump(1, 0.001)])
+        #expect(after == nil)
+    }
+
+    @Test func announcedHazardStaysQuietUntilLeftBehind() {
+        var a = RoadHazardAnnouncer()
+        let b = bump(1, 0.0017)
+        #expect(a.onTick(riderLat: 50.0, riderLon: 14.0, routeAhead: route, hazards: [b])?.id == 1)
+        a.didSpeak(b)
+        // A reroute hands the same hazard again, the rider still near it: quiet.
+        #expect(a.onTick(riderLat: 50.0001, riderLon: 14.0, routeAhead: route, hazards: [b]) == nil)
+        // ~800 m past it it is forgotten; a later ride towards it warns again.
+        _ = a.onTick(riderLat: 50.009, riderLon: 14.0, routeAhead: route, hazards: [b])
+        #expect(a.onTick(riderLat: 50.0, riderLon: 14.0, routeAhead: route, hazards: [b])?.id == 1)
+    }
+
+    @Test func outAndBackLegDoesNotHideTheWayOut() {
+        // Out ~700 m and back, the return line ~1.4 m east (MapKit draws
+        // the two directions apart): the bump on the way out sits exactly on
+        // the return line, and must not be projected onto it (~1.2 km ahead).
+        let outAndBack = [(lat: 50.0, lon: 14.0), (lat: 50.0063, lon: 14.0), (lat: 50.0, lon: 14.00002)]
+        var a = RoadHazardAnnouncer()
+        #expect(a.onTick(riderLat: 50.0, riderLon: 14.0, routeAhead: outAndBack,
+                         hazards: [bump(1, 0.0015, 0.00002)])?.id == 1)
+    }
+
+    @Test func longStraightSegmentStillWarnsPastItsEnd() {
+        // A 1 km straight, then a bend east; a crossing 65 m past the bend.
+        // `routeAhead` starts at the straight's start, the rider 900 m in:
+        // the crossing (~165 m ahead) must not fall off the trimmed line.
+        let bend = [(lat: 50.0, lon: 14.0), (lat: 50.009, lon: 14.0), (lat: 50.009, lon: 14.01)]
+        let crossing = RoadHazard(id: 7, lat: 50.009, lon: 14.00091, kind: .levelCrossing)
+        var a = RoadHazardAnnouncer()
+        #expect(a.onTick(riderLat: 50.0081, riderLon: 14.0, routeAhead: bend, hazards: [crossing])?.id == 7)
+    }
+
+    @Test func hazardTogglesDefaultOnForOlderSettings() {
+        let d = UserDefaults(suiteName: "test.hazards.\(UUID().uuidString)")!
+        // A blob written before the hazard toggles existed (imperial proves it decoded).
+        d.set(Data(#"{"units":"imperial","decimalSeparator":"period","clockFormat":"h24"}"#.utf8),
+              forKey: "dashNavSettings.v11")
+        let s = DashNavSettings(defaults: d)
+        #expect(s.units == .imperial)
+        #expect(s.roadHazardsEnabled && s.voiceRoadHazardsEnabled)
+        #expect(s.hazardBumpsEnabled && s.hazardCrossingsEnabled && s.hazardFordsEnabled)
+        #expect(s.hazardWarningsEnabled && s.hazardTollsEnabled)
+        s.hazardBumpsEnabled = false
+        #expect(DashNavSettings(defaults: d).hazardBumpsEnabled == false)
+        #expect(DashNavSettings(defaults: d).hazardFordsEnabled)
+        // The last kind off turns the layer off; the layer back on ticks all five.
+        s.hazardCrossingsEnabled = false
+        #expect(s.roadHazardsEnabled)
+        s.hazardFordsEnabled = false
+        s.hazardWarningsEnabled = false
+        #expect(s.roadHazardsEnabled)
+        s.hazardTollsEnabled = false
+        #expect(!s.roadHazardsEnabled)
+        s.roadHazardsEnabled = true
+        #expect(s.hazardBumpsEnabled && s.hazardCrossingsEnabled && s.hazardFordsEnabled
+                && s.hazardWarningsEnabled && s.hazardTollsEnabled)
+        #expect(DashNavSettings(defaults: d).roadHazardsEnabled && DashNavSettings(defaults: d).hazardBumpsEnabled)
+        // A kind unticked before the layer went off stays off when it's back on.
+        s.hazardBumpsEnabled = false
+        s.roadHazardsEnabled = false
+        s.roadHazardsEnabled = true
+        #expect(!s.hazardBumpsEnabled && s.hazardFordsEnabled)
+        s.voiceRoadHazardsEnabled = false
+        #expect(DashNavSettings(defaults: d).voiceRoadHazardsEnabled == false)
+        #expect(DashNavSettings(defaults: d).roadHazardsEnabled)
+    }
+
+    @Test func hazardPhrases() {
+        #expect(VoicePhrase.roadHazard(.bump, language: .english) == "Caution, speed bump ahead.")
+        #expect(VoicePhrase.roadHazard(.levelCrossing, language: .english) == "Caution, railway crossing.")
+        #expect(VoicePhrase.roadHazard(.levelCrossing, language: .czech) == "Pozor, železniční přejezd.")
+        #expect(VoicePhrase.roadHazard(.ford, language: .czech) == "Pozor, brod.")
+        #expect(VoicePhrase.roadHazard(.levelCrossing, language: .hindi).hasSuffix("।"))
+        #expect(VoicePhrase.roadHazard(.warning, sign: "falling_rocks", language: .czech) == "Pozor, padající kamení.")
+        #expect(VoicePhrase.roadHazard(.warning, sign: "deer", language: .english) == "Caution, animals crossing.")
+        #expect(VoicePhrase.roadHazard(.warning, sign: "side_winds", language: .english) == "Caution, danger ahead.")
+        #expect(VoicePhrase.roadHazard(.toll, language: .english) == "Toll booth ahead.")
+        for lang in VoiceLanguage.allCases {
+            for kind in RoadHazard.Kind.allCases {
+                #expect(VoicePhrase.roadHazard(kind, language: lang).count > 4, "\(lang.rawValue) \(kind)")
+            }
+            for sign in RoadHazard.warningSigns {
+                #expect(VoicePhrase.roadHazard(.warning, sign: sign, language: lang).count > 4, "\(lang.rawValue) \(sign)")
+            }
+        }
+    }
+}
+
+/// "Speak the speed limit now?" — once per over-limit episode (after two
+/// over ticks in a row), re-armed by time back under the limit or a new
+/// limit, with a global cooldown; only a spoken warning counts.
+struct SpeedLimitWarnerTests {
+
+    private let t0 = Date(timeIntervalSince1970: 1_000_000)
+    private func at(_ s: TimeInterval) -> Date { t0.addingTimeInterval(s) }
+
+    /// One loop tick: ask, and commit when told to speak (the phrase played).
+    private func step(_ w: inout SpeedLimitWarner, _ limit: Int?, over: Bool,
+                      _ s: TimeInterval) -> Bool {
+        let speak = w.shouldSpeak(limit: limit, over: over, now: at(s))
+        if speak, let limit { w.didSpeak(limit: limit, now: at(s)) }
+        return speak
+    }
+
+    @Test func speaksOncePerEpisode() {
+        var w = SpeedLimitWarner()
+        do { let spoke = step(&w, 50, over: false, 0); #expect(!spoke) }
+        do { let spoke = step(&w, 50, over: true, 1); #expect(!spoke) }   // 1st over tick
+        do { let spoke = step(&w, 50, over: true, 2); #expect(spoke) }
+        for s in 3...300 {
+            do { let spoke = step(&w, 50, over: true, TimeInterval(s)); #expect(!spoke) }
+        }
+    }
+
+    @Test func singleOverTickIsIgnored() {
+        var w = SpeedLimitWarner()
+        for s in 0..<20 {   // GPS spikes: over, under, over, under, …
+            do { let spoke = step(&w, 50, over: s % 2 == 0, TimeInterval(s)); #expect(!spoke) }
+        }
+        do { let spoke = step(&w, 50, over: true, 20); #expect(!spoke) }
+        do { let spoke = step(&w, 50, over: true, 21); #expect(spoke) }
+    }
+
+    @Test func droppedWarningIsRetried() {
+        var w = SpeedLimitWarner()
+        do { let ask = w.shouldSpeak(limit: 50, over: true, now: at(0)); #expect(!ask) }
+        do { let ask = w.shouldSpeak(limit: 50, over: true, now: at(1)); #expect(ask) }
+        // Synth was busy, so no didSpeak: the next tick asks again.
+        do { let ask = w.shouldSpeak(limit: 50, over: true, now: at(2)); #expect(ask) }
+        w.didSpeak(limit: 50, now: at(2))
+        do { let ask = w.shouldSpeak(limit: 50, over: true, now: at(3)); #expect(!ask) }
+    }
+
+    @Test func shortDipUnderDoesNotRearm() {
+        var w = SpeedLimitWarner()
+        do { let spoke = step(&w, 50, over: true, 0); #expect(!spoke) }
+        do { let spoke = step(&w, 50, over: true, 1); #expect(spoke) }
+        do { let spoke = step(&w, 50, over: false, 100); #expect(!spoke) }
+        do { let spoke = step(&w, 50, over: false, 105); #expect(!spoke) }   // 5 s < rearm
+        do { let spoke = step(&w, 50, over: true, 106); #expect(!spoke) }
+        do { let spoke = step(&w, 50, over: true, 107); #expect(!spoke) }
+    }
+
+    @Test func rearmsAfterTimeUnder() {
+        var w = SpeedLimitWarner()
+        do { let spoke = step(&w, 50, over: true, 0); #expect(!spoke) }
+        do { let spoke = step(&w, 50, over: true, 1); #expect(spoke) }
+        do { let spoke = step(&w, 50, over: false, 100); #expect(!spoke) }
+        do { let spoke = step(&w, 50, over: false, 100 + SpeedLimitWarner.rearmSeconds); #expect(!spoke) }
+        do { let spoke = step(&w, 50, over: true, 115); #expect(!spoke) }
+        do { let spoke = step(&w, 50, over: true, 116); #expect(spoke) }
+    }
+
+    @Test func signGapIsNotTimeUnder() {
+        var w = SpeedLimitWarner()
+        do { let spoke = step(&w, 50, over: true, 0); #expect(!spoke) }
+        do { let spoke = step(&w, 50, over: true, 1); #expect(spoke) }
+        do { let spoke = step(&w, 50, over: false, 100); #expect(!spoke) }
+        for s in 101...114 {   // sign drops out
+            do { let spoke = step(&w, nil, over: false, TimeInterval(s)); #expect(!spoke) }
+        }
+        // Back under for one tick only: the 15 s gap must not re-arm.
+        do { let spoke = step(&w, 50, over: false, 115); #expect(!spoke) }
+        do { let spoke = step(&w, 50, over: true, 116); #expect(!spoke) }
+        do { let spoke = step(&w, 50, over: true, 117); #expect(!spoke) }
+    }
+
+    @Test func limitChangeRearms() {
+        var w = SpeedLimitWarner()
+        do { let spoke = step(&w, 90, over: true, 0); #expect(!spoke) }
+        do { let spoke = step(&w, 90, over: true, 1); #expect(spoke) }
+        do { let spoke = step(&w, 90, over: true, 70); #expect(!spoke) }
+        // Same episode, but a new sign → warn again (cooldown has passed),
+        // after its own two over ticks: one tick on a new limit is not enough.
+        do { let spoke = step(&w, 50, over: true, 71); #expect(!spoke) }
+        do { let spoke = step(&w, 50, over: true, 72); #expect(spoke) }
+    }
+
+    @Test func limitFlickerDoesNotRepeatTheWarning() {
+        var w = SpeedLimitWarner()
+        do { let spoke = step(&w, 90, over: true, 0); #expect(!spoke) }
+        do { let spoke = step(&w, 90, over: true, 1); #expect(spoke) }
+        // One fix matches a 50 slip road, then the 90 road again: still the
+        // same episode, so nothing is said even after the cooldown.
+        do { let spoke = step(&w, 50, over: true, 70); #expect(!spoke) }
+        for s in 71...140 {
+            do { let spoke = step(&w, 90, over: true, TimeInterval(s)); #expect(!spoke) }
+        }
+    }
+
+    @Test func cooldownHoldsEvenWhenRearmed() {
+        var w = SpeedLimitWarner()
+        do { let spoke = step(&w, 90, over: true, 0); #expect(!spoke) }
+        do { let spoke = step(&w, 90, over: true, 1); #expect(spoke) }
+        // New limit re-arms, but only 20 s since the last warning.
+        do { let spoke = step(&w, 50, over: true, 21); #expect(!spoke) }
+        do { let spoke = step(&w, 50, over: true, 60); #expect(!spoke) }
+        // Still over, still armed: speaks once the cooldown is over.
+        do { let spoke = step(&w, 50, over: true, 1 + SpeedLimitWarner.cooldownSeconds); #expect(spoke) }
+    }
+}
+
+// MARK: - Radarbot-mode proximity tracker tests
+
+@MainActor
+struct RadarAlertTrackerTests {
+
+    private let tracker = RadarAlertTracker()
+
+    @Test func beepsAccelerateAndPitchRisesAsDistanceShrinks() {
+        let cam = RadarAlertTracker.Camera(
+            id: 100, latitude: 50.0040, longitude: 14.0,
+            maxspeedKmh: 60, isSection: false
+        )
+        // Evaluate at ~444 m, ~222 m, ~111 m, ~55 m heading due north at 55 km/h (under limit).
+        let aFar = tracker.evaluate(
+            riderLat: 50.0000, riderLon: 14.0, headingDegrees: 0,
+            riderSpeedKmh: 55, fallbackLimitKmh: nil, toleranceKmh: 3,
+            routeAhead: [], cameras: [cam])
+        let aMid = tracker.evaluate(
+            riderLat: 50.0020, riderLon: 14.0, headingDegrees: 0,
+            riderSpeedKmh: 55, fallbackLimitKmh: nil, toleranceKmh: 3,
+            routeAhead: [], cameras: [cam])
+        let aNear = tracker.evaluate(
+            riderLat: 50.0030, riderLon: 14.0, headingDegrees: 0,
+            riderSpeedKmh: 55, fallbackLimitKmh: nil, toleranceKmh: 3,
+            routeAhead: [], cameras: [cam])
+        let aCrit = tracker.evaluate(
+            riderLat: 50.0035, riderLon: 14.0, headingDegrees: 0,
+            riderSpeedKmh: 55, fallbackLimitKmh: nil, toleranceKmh: 3,
+            routeAhead: [], cameras: [cam])
+
+        #expect(aFar?.intensity == .far)
+        #expect(aMid?.intensity == .medium)
+        #expect(aNear?.intensity == .near)
+        #expect(aCrit?.intensity == .critical)
+        #expect(aCrit?.doublePulse == true)
+        #expect(aFar?.doublePulse == false)
+
+        if let aFar, let aMid, let aNear, let aCrit {
+            #expect(aFar.beepIntervalSeconds > aMid.beepIntervalSeconds)
+            #expect(aMid.beepIntervalSeconds > aNear.beepIntervalSeconds)
+            #expect(aNear.beepIntervalSeconds > aCrit.beepIntervalSeconds)
+
+            #expect(aFar.beepFrequencyHz < aMid.beepFrequencyHz)
+            #expect(aMid.beepFrequencyHz < aNear.beepFrequencyHz)
+            #expect(aNear.beepFrequencyHz < aCrit.beepFrequencyHz)
+
+            #expect(aFar.progress < aMid.progress)
+            #expect(aMid.progress < aNear.progress)
+            #expect(aNear.progress < aCrit.progress)
+        }
+    }
+
+    @Test func overspeedEscalatesIntensityAndShortensBeepInterval() {
+        let cam = RadarAlertTracker.Camera(
+            id: 101, latitude: 50.0016, longitude: 14.0, // ~178 m north
+            maxspeedKmh: 60, isSection: false
+        )
+        let under = tracker.evaluate(
+            riderLat: 50.0, riderLon: 14.0, headingDegrees: 0,
+            riderSpeedKmh: 55, fallbackLimitKmh: nil, toleranceKmh: 3,
+            routeAhead: [], cameras: [cam])
+        let over = tracker.evaluate(
+            riderLat: 50.0, riderLon: 14.0, headingDegrees: 0,
+            riderSpeedKmh: 80, fallbackLimitKmh: nil, toleranceKmh: 3,
+            routeAhead: [], cameras: [cam])
+
+        #expect(under?.isOverLimit == false)
+        #expect(over?.isOverLimit == true)
+        #expect(under?.riderSpeedKmh == 55)
+        #expect(over?.riderSpeedKmh == 80)
+        #expect(under?.intensity == .medium)
+        #expect(over?.intensity == .critical)
+        if let under, let over {
+            #expect(over.beepIntervalSeconds < under.beepIntervalSeconds)
+            #expect(over.beepFrequencyHz > under.beepFrequencyHz)
+        }
+    }
+
+    @Test func alertClearsImmediatelyAfterPassingCamera() {
+        let cam = RadarAlertTracker.Camera(
+            id: 102, latitude: 50.0, longitude: 14.0,
+            maxspeedKmh: 80, isSection: false
+        )
+        // Rider already 60 m past the camera, heading north → camera is behind.
+        let passed = tracker.evaluate(
+            riderLat: 50.00055, riderLon: 14.0, headingDegrees: 0,
+            riderSpeedKmh: 70, fallbackLimitKmh: nil, toleranceKmh: 3,
+            routeAhead: [], cameras: [cam])
+        #expect(passed == nil)
+    }
+
+    @Test func usesFallbackRoadLimitWhenCameraHasNone() {
+        let cam = RadarAlertTracker.Camera(
+            id: 103, latitude: 50.0020, longitude: 14.0,
+            maxspeedKmh: nil, isSection: false
+        )
+        let alert = tracker.evaluate(
+            riderLat: 50.0, riderLon: 14.0, headingDegrees: 0,
+            riderSpeedKmh: 70, fallbackLimitKmh: 60, toleranceKmh: 3,
+            routeAhead: [], cameras: [cam])
+        #expect(alert?.maxspeedKmh == 60)
+        #expect(alert?.isOverLimit == true)
+    }
+
+    @Test func alongRouteIgnoresParallelRoadCamera() {
+        let route: [(lat: Double, lon: Double)] = [
+            (50.000, 14.000),
+            (50.005, 14.000),
+        ]
+        // Camera ~210 m east of the route (> 60 m lateral gate).
+        let parallel = RadarAlertTracker.Camera(
+            id: 104, latitude: 50.002, longitude: 14.003,
+            maxspeedKmh: 60, isSection: false
+        )
+        let alert = tracker.evaluate(
+            riderLat: 50.000, riderLon: 14.000, headingDegrees: 0,
+            riderSpeedKmh: 60, fallbackLimitKmh: nil, toleranceKmh: 3,
+            routeAhead: route, cameras: [parallel])
+        #expect(alert == nil)
+    }
+
+    @Test func radarDistanceFormattingBucketsCleanly() {
+        #expect(MapFrame.radarDistanceText(meters: 448, imperial: false) == "440 m")
+        #expect(MapFrame.radarDistanceText(meters: 134, imperial: false) == "130 m")
+        #expect(MapFrame.radarDistanceText(meters: 4, imperial: false) == "5 m")
+        #expect(MapFrame.radarDistanceText(meters: 150, imperial: true) == "500 ft")
+    }
+
+    @Test func radarVoicePhraseIncludesKindAndLimitInPortuguese() {
+        #expect(VoicePhrase.speedCamera(.portuguese, kind: .fixed, limit: nil)
+                == "Atenção, radar fixo à frente.")
+        #expect(VoicePhrase.speedCamera(.portuguese, kind: .fixed, limit: 60)
+                == "Atenção, radar fixo à frente. Limite de velocidade 60.")
+        #expect(VoicePhrase.speedCamera(.portuguese, kind: .mobile, limit: 80)
+                == "Atenção, radar móvel à frente. Limite de velocidade 80.")
+        #expect(VoicePhrase.speedCamera(.portuguese, kind: .monitoring, limit: nil)
+                == "Atenção, câmera de monitoramento à frente.")
+        #expect(VoicePhrase.speedCamera(.portuguese, kind: .monitoring, limit: 50)
+                == "Atenção, câmera de monitoramento à frente. Limite de velocidade 50.")
+    }
+
+    @Test func osmTagsClassifyFixedMobileAndMonitoringCameras() {
+        #expect(SpeedCameraService.classifyKind(tags: ["highway": "speed_camera"]) == .fixed)
+        #expect(SpeedCameraService.classifyKind(tags: ["highway": "speed_camera", "speed_camera": "mobile"]) == .mobile)
+        #expect(SpeedCameraService.classifyKind(tags: ["highway": "speed_camera", "note": "Radar móvel PRF"]) == .mobile)
+        #expect(SpeedCameraService.classifyKind(tags: ["man_made": "surveillance", "surveillance:zone": "traffic"]) == .monitoring)
+        #expect(SpeedCameraService.classifyKind(tags: ["highway": "speed_camera", "enforcement": "traffic_signals"]) == .trafficLightCamera)
+        #expect(SpeedCameraService.classifyKind(tags: ["highway": "speed_camera", "enforcement": "traffic_signals", "maxspeed": "60"]) == .trafficLightRadar)
+        #expect(RoadHazard.kind(tags: ["amenity": "police"]) == .police)
+    }
+
+    @Test func ridePOIClassifiesFuelCafeAndRestaurantAndFiltersAlongRoute() {
+        #expect(RidePOI.kind(tags: ["amenity": "fuel"]) == .fuel)
+        #expect(RidePOI.kind(tags: ["amenity": "cafe"]) == .cafe)
+        #expect(RidePOI.kind(tags: ["amenity": "restaurant"]) == .restaurant)
+        #expect(RidePOI.kind(tags: ["amenity": "fast_food"]) == .restaurant)
+        #expect(RidePOI.kind(tags: ["amenity": "bank"]) == nil)
+
+        let route: [(lat: Double, lon: Double)] = [
+            (50.000, 14.000),
+            (50.010, 14.000),
+        ]
+        let onRoute = RidePOI(id: 1, lat: 50.005, lon: 14.001, kind: .fuel, name: "Posto BR") // ~71 m east
+        let farOff = RidePOI(id: 2, lat: 50.005, lon: 14.010, kind: .cafe, name: "Longe")     // ~715 m east
+        let filtered = RidePOI.along(route: route, [onRoute, farOff])
+        #expect(filtered == [onRoute])
+    }
+
+    @Test func riskZoneGeoJSONAndKMLParsingAndProximity() throws {
+        let geoJSON = """
+        {
+          "type": "FeatureCollection",
+          "features": [
+            {
+              "type": "Feature",
+              "properties": { "nome": "Zona Teste RJ", "faccao": "Grupo A" },
+              "geometry": {
+                "type": "Polygon",
+                "coordinates": [[
+                  [-43.200, -22.900],
+                  [-43.195, -22.900],
+                  [-43.195, -22.895],
+                  [-43.200, -22.895],
+                  [-43.200, -22.900]
+                ]]
+              }
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let gjZones = try RiskZoneParser.parse(data: geoJSON, filename: "rj.geojson")
+        #expect(gjZones.count == 1)
+        #expect(gjZones[0].name == "Zona Teste RJ")
+        #expect(gjZones[0].group == "Grupo A")
+        #expect(gjZones[0].contains(lat: -22.8975, lon: -43.1975) == true)
+        #expect(gjZones[0].distanceMeters(fromLat: -22.8975, lon: -43.1975) == 0)
+        // ~222 m south of southern edge (-22.900):
+        let outsideDist = gjZones[0].distanceMeters(fromLat: -22.902, lon: -43.1975)
+        #expect(outsideDist > 180 && outsideDist < 260)
+
+        let kml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <kml><Document><Placemark>
+          <name>Área KML</name>
+          <Polygon><outerBoundaryIs><LinearRing><coordinates>
+            -43.200,-22.900,0 -43.195,-22.900,0 -43.195,-22.895,0 -43.200,-22.895,0
+          </coordinates></LinearRing></outerBoundaryIs></Polygon>
+        </Placemark></Document></kml>
+        """.data(using: .utf8)!
+        let kmlZones = try RiskZoneParser.parse(data: kml, filename: "rj.kml")
+        #expect(kmlZones.count == 1)
+        #expect(kmlZones[0].name == "Área KML")
+        #expect(kmlZones[0].contains(lat: -22.8975, lon: -43.1975) == true)
+    }
+
+    @Test func fogoCruzadoDecodingAndRiskTrackerPriorityAndCooldown() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let iso = ISO8601DateFormatter()
+        let freshDate = iso.string(from: now.addingTimeInterval(-900))        // 15 min ago
+        let staleDate = iso.string(from: now.addingTimeInterval(-6 * 3600))   // 6 h ago
+
+        let payload = """
+        {
+          "data": [
+            {
+              "id": "occ-fresh",
+              "latitude": "-22.901",
+              "longitude": "-43.198",
+              "date": "\(freshDate)",
+              "address": "Av. Brasil",
+              "policeAction": false,
+              "neighborhood": { "name": "Bonsucesso" }
+            },
+            {
+              "id": "occ-stale",
+              "latitude": -22.901,
+              "longitude": -43.198,
+              "date": "\(staleDate)",
+              "policeAction": true
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let decoded = FogoCruzadoService.decodeOccurrences(payload, now: now, maxAgeHours: 3)
+        #expect(decoded.count == 1)
+        #expect(decoded[0].id == "occ-fresh")
+        #expect(decoded[0].neighborhood == "Bonsucesso")
+
+        let zone = RiskZone(id: "z1", name: "Zona Teste", ring: [
+            .init(lat: -22.900, lon: -43.200),
+            .init(lat: -22.900, lon: -43.195),
+            .init(lat: -22.895, lon: -43.195),
+            .init(lat: -22.895, lon: -43.200),
+        ])
+
+        var tracker = RiskAlertTracker()
+        // Live Fogo Cruzado occurrence takes priority over static zone.
+        let r1 = tracker.evaluate(
+            riderLat: -22.898, riderLon: -43.198, radiusMeters: 800,
+            zones: [zone], incidents: decoded, now: now)
+        #expect(r1.alert?.kind == .liveIncident(policeAction: false))
+        #expect(r1.spokenPhrase?.contains("tiroteio") == true)
+        #expect(r1.spokenPhrase?.contains("Bonsucesso") == true)
+
+        // Cooldown suppresses repeat speech 1 minute later for the same incident.
+        let r2 = tracker.evaluate(
+            riderLat: -22.898, riderLon: -43.198, radiusMeters: 800,
+            zones: [zone], incidents: decoded, now: now.addingTimeInterval(60))
+        #expect(r2.alert?.id == r1.alert?.id)
+        #expect(r2.spokenPhrase == nil)
+
+        // Without live incident, being inside the zone produces `.insideZone`.
+        let r3 = tracker.evaluate(
+            riderLat: -22.898, riderLon: -43.198, radiusMeters: 800,
+            zones: [zone], incidents: [], now: now)
+        #expect(r3.alert?.kind == .insideZone)
+        #expect(r3.spokenPhrase?.contains("entrou em uma área de risco") == true)
+    }
+
+    @Test func neuralVoicePackAssetMappingForFranciscaAntonioAndSystem() {
+        #expect(VoiceNavigator.radarClipAssets(pack: .francisca, kind: .fixed, limitDisplay: 60)
+                == ["voice_francisca_radar_fixed", "voice_francisca_limit_60"])
+        #expect(VoiceNavigator.radarClipAssets(pack: .antonio, kind: .mobile, limitDisplay: 80)
+                == ["voice_antonio_radar_mobile", "voice_antonio_limit_80"])
+        #expect(VoiceNavigator.radarClipAssets(pack: .francisca, kind: .monitoring, limitDisplay: nil)
+                == ["voice_francisca_radar_monitoring"])
+        #expect(VoiceNavigator.radarClipAssets(pack: .system, kind: .fixed, limitDisplay: 60) == nil)
+
+        #expect(VoiceNavigator.riskClipAssets(pack: .antonio, kind: .liveIncident(policeAction: false))
+                == ["voice_antonio_risk_shootout"])
+        #expect(VoiceNavigator.riskClipAssets(pack: .francisca, kind: .insideZone)
+                == ["voice_francisca_risk_inside"])
+        #expect(VoiceNavigator.riskClipAssets(pack: .system, kind: .approachingZone) == nil)
+    }
+
+    @Test func spotifyPKCEChallengeMatchesRFC7636AndDecodesTrack() {
+        // RFC 7636 Appendix B test vector
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        #expect(SpotifyClient.codeChallenge(for: verifier) == expected)
+
+        let url = SpotifyClient.authorizeURL(clientID: "test-client",
+                                             codeChallenge: expected,
+                                             state: "state-123")
+        #expect(url?.absoluteString.contains("redirect_uri=tripperdash://spotify-callback") == true
+                || url?.absoluteString.contains("tripperdash%3A%2F%2Fspotify-callback") == true)
+        #expect(url?.absoluteString.contains("code_challenge_method=S256") == true)
+
+        let json = """
+        {
+          "is_playing": true,
+          "item": {
+            "name": "Highway Star",
+            "artists": [{ "name": "Deep Purple" }],
+            "album": {
+              "name": "Machine Head",
+              "images": [
+                { "url": "https://i.scdn.co/image/large640", "width": 640, "height": 640 },
+                { "url": "https://i.scdn.co/image/med300", "width": 300, "height": 300 },
+                { "url": "https://i.scdn.co/image/thumb64", "width": 64, "height": 64 }
+              ]
+            }
+          }
+        }
+        """.data(using: .utf8)!
+
+        let decoded = SpotifyClient.decodeCurrentlyPlayingWithArtwork(json)
+        #expect(decoded?.nowPlaying.title == "Highway Star")
+        #expect(decoded?.nowPlaying.artist == "Deep Purple")
+        #expect(decoded?.nowPlaying.album == "Machine Head")
+        #expect(decoded?.nowPlaying.playing == true)
+        #expect(decoded?.artworkURL?.absoluteString == "https://i.scdn.co/image/thumb64")
+    }
+
+    @Test func wazeThemeTrafficURLAndTopTurnModalRule() {
+        // TomTom live traffic tile URL builder
+        #expect(LiveTrafficConfig.flowTileURL(z: 15, x: 123, y: 456, apiKey: "") == nil)
+        let trafficURL = LiveTrafficConfig.flowTileURL(z: 15, x: 123, y: 456, apiKey: "demo-key")
+        #expect(trafficURL?.absoluteString.contains("/flow/relative0/15/123/456.png") == true)
+        #expect(trafficURL?.absoluteString.contains("key=demo-key") == true)
+
+        // Waze vs Apple vs Classic color matrices & route palette
+        let appleLight = MapStyle.light.compositeTransform(theme: .apple)
+        let appleDark = MapStyle.dark.compositeTransform(theme: .apple)
+        let wazeDark = MapStyle.dark.compositeTransform(theme: .waze)
+        let classicDark = MapStyle.dark.compositeTransform(theme: .classic)
+        #expect(MapVisualTheme.apple.label == "Estilo Apple")
+        #expect(appleLight != nil && appleDark != nil && wazeDark != nil && classicDark != nil)
+        #expect(appleDark?.matrix != wazeDark?.matrix)
+        #expect(appleDark?.matrix != classicDark?.matrix)
+        #expect(wazeDark?.matrix != classicDark?.matrix)
+        #expect(MapStyle.light.routeCoreColor(theme: .apple) != nil)
+        #expect(MapStyle.dark.routeCoreColor(theme: .apple) != nil)
+        #expect(MapStyle.light.routeCoreColor(theme: .waze) != nil)
+        #expect(MapStyle.light.routeCoreColor(theme: .classic) == nil)
+
+        // Slide-down top turn modal: visible within 500 m or first 5 s of new step, retracts on straightaways
+        #expect(ActiveNavLoop.shouldShowTopTurnModal(
+            distanceMeters: 420, secondsSinceStepChange: 30, isRerouting: false, isWrongWay: false) == true)
+        #expect(ActiveNavLoop.shouldShowTopTurnModal(
+            distanceMeters: 2400, secondsSinceStepChange: 2.5, isRerouting: false, isWrongWay: false) == true)
+        #expect(ActiveNavLoop.shouldShowTopTurnModal(
+            distanceMeters: 2400, secondsSinceStepChange: 8.0, isRerouting: false, isWrongWay: false) == false)
+        #expect(ActiveNavLoop.shouldShowTopTurnModal(
+            distanceMeters: 2400, secondsSinceStepChange: 8.0, isRerouting: true, isWrongWay: false) == true)
+    }
+
+    @Test func adjustable3DTiltWhatsAppURLAndMapaRadarCategories() {
+        #expect(DashPerspective.clampedMaxTilt(5) == 15)
+        #expect(DashPerspective.clampedMaxTilt(38) == 38)
+        #expect(DashPerspective.clampedMaxTilt(90) == 55)
+        #expect(DashPerspective.targetTilt(zoom: 1.0, maxTiltDegrees: 30) == 30)
+
+        let waURL = URL(string: "tripperdash://notify?app=whatsapp&sender=Ana&text=Cheguei")!
+        let parsed = AppStatus.parseWhatsAppNotifyURL(waURL)
+        #expect(parsed?.sender == "Ana")
+        #expect(parsed?.text == "Cheguei")
+        #expect(AppStatus.parseWhatsAppNotifyURL(URL(string: "tripperdash://quick?to=home")!) == nil)
+
+        #expect(VoicePhrase.speedCamera(.portuguese, kind: .trafficLightCamera, limit: nil).contains("semáforo com câmera"))
+        #expect(VoicePhrase.speedCamera(.portuguese, kind: .trafficLightRadar, limit: 60).contains("semáforo com radar"))
+        #expect(VoicePhrase.roadHazard(.police, language: .portuguese).contains("polícia rodoviária"))
+
+        // Distinct neural voice clip assets for all 7 MapaRadar alert types
+        #expect(VoiceNavigator.radarClipAssets(pack: .francisca, kind: .trafficLightCamera, limitDisplay: nil)
+                == ["voice_francisca_radar_sem_cam"])
+        #expect(VoiceNavigator.radarClipAssets(pack: .antonio, kind: .trafficLightRadar, limitDisplay: 60)
+                == ["voice_antonio_radar_sem_rad", "voice_antonio_limit_60"])
+        #expect(VoiceNavigator.hazardClipAssets(pack: .francisca, kind: .police) == ["voice_francisca_hazard_prf"])
+        #expect(VoiceNavigator.hazardClipAssets(pack: .antonio, kind: .toll) == ["voice_antonio_hazard_toll"])
+        #expect(VoiceNavigator.hazardClipAssets(pack: .francisca, kind: .bump) == ["voice_francisca_hazard_bump"])
+        #expect(VoiceNavigator.hazardClipAssets(pack: .francisca, kind: .warning, sign: "robbery") == ["voice_francisca_incident_thief"])
+        #expect(VoiceNavigator.hazardClipAssets(pack: .antonio, kind: .warning, sign: "accident") == ["voice_antonio_incident_accident"])
+        #expect(VoiceNavigator.hazardClipAssets(pack: .francisca, kind: .warning, sign: "roadworks") == ["voice_francisca_incident_roadworks"])
+        #expect(VoiceNavigator.hazardClipAssets(pack: .antonio, kind: .warning, sign: "pothole") == ["voice_antonio_incident_pothole"])
+        #expect(VoiceNavigator.hazardClipAssets(pack: .francisca, kind: .warning, sign: "flooding") == ["voice_francisca_incident_flood"])
+        #expect(VoiceNavigator.hazardClipAssets(pack: .antonio, kind: .warning, sign: "waterlogged") == ["voice_antonio_incident_waterlogged"])
+        #expect(VoiceNavigator.hazardClipAssets(pack: .francisca, kind: .warning, sign: "slippery_road") == ["voice_francisca_incident_slippery"])
+
+        // RadarAlertTracker also tracks PRF / Pedágio / Lombada continuously until passed!
+        let tracker = RadarAlertTracker()
+        let prf = RoadHazard(id: 901, lat: 50.0020, lon: 14.0, kind: .police) // ~222 m north
+        let approaching = tracker.evaluate(
+            riderLat: 50.0000, riderLon: 14.0, headingDegrees: 0,
+            riderSpeedKmh: 70, fallbackLimitKmh: 60, toleranceKmh: 3,
+            routeAhead: [], cameras: [], hazards: [prf]
+        )
+        #expect(approaching?.hazardKind == .police)
+        #expect(approaching?.isSpeedCamera == false)
+        #expect(approaching?.isOverLimit == false)
+        #expect((approaching?.distanceMeters ?? 0) > 150)
+
+        // Once passed (rider north of PRF still heading north) → nil so Meia-Lua retracts immediately!
+        let passed = tracker.evaluate(
+            riderLat: 50.0030, riderLon: 14.0, headingDegrees: 0,
+            riderSpeedKmh: 70, fallbackLimitKmh: 60, toleranceKmh: 3,
+            routeAhead: [], cameras: [], hazards: [prf]
+        )
+        #expect(passed == nil)
+    }
+
+    @Test func mapTileProvidersAndGoogleSessionHelpers() {
+        #expect(MapTileProvider.osm.cacheNamespace == "osm")
+        #expect(MapTileProvider.esriStreet.cacheNamespace == "esri_street")
+        #expect(MapTileProvider.googleRoadmap.requiresGoogleAPIKey == true)
+        #expect(MapTileProvider.googleHybrid.isSatelliteImagery == true)
+        #expect(MapTileProvider.osm.allowsPersistentDiskCache == true)
+        #expect(MapTileProvider.esriStreet.allowsPersistentDiskCache == true)
+        #expect(MapTileProvider.googleRoadmap.allowsPersistentDiskCache == false)
+
+        // Fallback to OSM when Google is selected without an API key
+        MapTileProviderConfig.sync(provider: .googleRoadmap, googleAPIKey: "")
+        #expect(MapTileProviderConfig.effectiveProvider == .osm)
+        MapTileProviderConfig.sync(provider: .googleHybrid, googleAPIKey: "AIzaTestKey123")
+        #expect(MapTileProviderConfig.effectiveProvider == .googleHybrid)
+        #expect(MapStyle.dark.compositeTransform(theme: .waze) == nil)
+        // Restore default OSM so other tests are unaffected
+        MapTileProviderConfig.sync(provider: .osm, googleAPIKey: "")
+
+        // Decode official Google createSession JSON & build 2D tile URL
+        let sample = Data(#"{"session":"sess_abc123","expiry":"1893456000"}"#.utf8)
+        let decoded = GoogleMapTilesSessionManager.decodeSessionResponse(sample)
+        #expect(decoded?.session == "sess_abc123")
+        #expect(decoded?.expiryEpoch == 1893456000)
+
+        let url = GoogleMapTilesSessionManager.tileURL(z: 15, x: 12420, y: 18582, session: "sess_abc123", apiKey: "AIzaTest")
+        #expect(url?.absoluteString.contains("tile.googleapis.com/v1/2dtiles/15/12420/18582") == true)
+        #expect(url?.absoluteString.contains("session=sess_abc123") == true)
+    }
+
+    @Test func routeMapPreloaderCollectsUniqueOrderedTilesWithinBudget() {
+        let rioStart = CLLocationCoordinate2D(latitude: -22.9068, longitude: -43.1729)
+        let rioMid   = CLLocationCoordinate2D(latitude: -22.9200, longitude: -43.1850)
+        let rioEnd   = CLLocationCoordinate2D(latitude: -22.9519, longitude: -43.2105)
+        let tiles = RouteMapPreloader.collectTileAddresses(
+            coordinates: [rioStart, rioMid, rioEnd],
+            strideMeters: 700,
+            maxTiles: 300
+        )
+        #expect(!tiles.isEmpty)
+        #expect(tiles.count <= 300)
+        // Unique set matches ordered array count
+        #expect(Set(tiles).count == tiles.count)
+        // Priority 1 tiles are z=15 base dash tiles
+        #expect(tiles.first?.z == 15)
+        // Includes z=16 city detail and z=13 overview when under cap
+        #expect(tiles.contains { $0.z == 16 })
+        #expect(tiles.contains { $0.z == 13 })
+    }
+
+    @Test func bikeLinkInstantReconnectHandlesManualIPWithoutRouter() {
+        // Standard satisfied Wi-Fi recovery wakes reconnect
+        #expect(BikeLink.shouldWakeReconnect(
+            wasSatisfied: false, isSatisfied: true,
+            wasDashSubnetUp: false, isDashSubnetUp: false
+        ) == true)
+        // Manual IP without Router: NWPath stays unsatisfied, but 192.168.1.x comes up → still wakes!
+        #expect(BikeLink.shouldWakeReconnect(
+            wasSatisfied: false, isSatisfied: false,
+            wasDashSubnetUp: false, isDashSubnetUp: true
+        ) == true)
+        // Already up → no redundant wake
+        #expect(BikeLink.shouldWakeReconnect(
+            wasSatisfied: false, isSatisfied: false,
+            wasDashSubnetUp: true, isDashSubnetUp: true
+        ) == false)
+
+        // Blip protection: keep live link when 192.168.1.x is still present even if NWPath is unsatisfied
+        #expect(BikeLink.shouldKeepLinkAfterBlip(lastWifiSatisfied: false, dashSubnetUp: true) == true)
+        #expect(BikeLink.shouldKeepLinkAfterBlip(lastWifiSatisfied: false, dashSubnetUp: false) == false)
+    }
+
+    @Test func searchBarParsesGoogleMapsCoordinatesDMSAndLinks() {
+        // Decimal coordinates copied from Google Maps
+        let dec = SharedDestinationResolver.parseLatLonPair("-22.951916, -43.210487")
+        #expect(dec != nil)
+        #expect(abs((dec?.latitude ?? 0) - (-22.951916)) < 0.0001)
+        #expect(abs((dec?.longitude ?? 0) - (-43.210487)) < 0.0001)
+
+        // DMS coordinates copied from Google Maps (South/West & Portuguese Oeste)
+        let dms = SharedDestinationResolver.parseLatLonPair(#"22°57'06.9"S 43°12'37.8"W"#)
+        #expect(dms != nil)
+        #expect(abs((dms?.latitude ?? 0) - (-22.951917)) < 0.001)
+        #expect(abs((dms?.longitude ?? 0) - (-43.210500)) < 0.001)
+
+        let dmsPT = SharedDestinationResolver.parseLatLonPair(#"22°57'06.9"S 43°12'37.8"O"#)
+        #expect(dmsPT != nil)
+
+        // Detection helper for pasted coordinates and short links
+        #expect(SharedDestinationResolver.looksLikeCoordinateOrMapLink("-22.9519, -43.2104") == true)
+        #expect(SharedDestinationResolver.looksLikeCoordinateOrMapLink("https://maps.app.goo.gl/abc123XYZ") == true)
+        #expect(SharedDestinationResolver.looksLikeCoordinateOrMapLink("Avenida Atlântica Copacabana") == false)
+    }
+
+    @Test func weatherTitlesTranslateToPortuguese() {
+        #expect(MapFrame.weatherLocalizedTitle("Dense fog") == "Neblina densa")
+        #expect(MapFrame.weatherLocalizedTitle("Heavy rain") == "Chuva forte")
+        #expect(MapFrame.weatherLocalizedTitle("Storm") == "Tempestade")
+        #expect(MapFrame.weatherLocalizedTitle("Crosswind") == "Vento lateral")
+        #expect(MapFrame.weatherLocalizedTitle("Frost risk") == "Risco geada")
+        #expect(MapFrame.weatherShortTitle("Dense fog") == "Neblina")
+        #expect(MapFrame.weatherShortTitle("Heavy rain") == "Chuva")
+        #expect(MapFrame.weatherShortTitle("Strong wind") == "Vento")
+    }
+
+    @Test func nextWaypointLabelSupportsPortuguesePreposition() {
+        #expect(ActiveNavLoop.nextWaypointLabel(name: "Casa", etaSeconds: 900) == "15 min to Casa")
+        #expect(ActiveNavLoop.nextWaypointLabel(name: "Casa", etaSeconds: 900, preposition: "para") == "15 min para Casa")
+    }
+
+    @Test func mapaRadarImporterParsesIGOGPXKMLAndDeduplicatesOSM() throws {
+        // 1. iGO speedcam.txt covering all 7 MapaRadar categories
+        let igo = """
+        X,Y,TYPE,SPEED,DIRTYPE,DIRECTION
+        -43.1729,-22.9068,1,60,1,90
+        -43.1800,-22.9100,2,50,1,180
+        -43.1850,-22.9150,3,0,1,270
+        -43.1900,-22.9200,5,80,0,0
+        -43.1950,-22.9250,6,0,0,0
+        -43.2000,-22.9300,12,0,0,0
+        -43.2050,-22.9350,14,0,0,0
+        """
+        let resIGO = try MapaRadarImporter.parse(data: Data(igo.utf8), filename: "speedcam.txt")
+        #expect(resIGO.cameras.count == 4)
+        #expect(resIGO.hazards.count == 3)
+        #expect(resIGO.cameras[0].kind == .fixed && resIGO.cameras[0].maxspeedKmh == 60)
+        #expect(resIGO.cameras[1].kind == .trafficLightRadar && resIGO.cameras[1].maxspeedKmh == 50)
+        #expect(resIGO.cameras[2].kind == .trafficLightCamera && resIGO.cameras[2].maxspeedKmh == nil)
+        #expect(resIGO.cameras[3].kind == .mobile && resIGO.cameras[3].maxspeedKmh == 80)
+        #expect(resIGO.hazards.map(\.kind) == [.police, .toll, .bump])
+        #expect(resIGO.cameras.allSatisfy { $0.id < 0 })
+
+        // 2. MapaRadar GPX export
+        let gpx = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <gpx version="1.1">
+          <wpt lat="-22.9500" lon="-43.2100"><name>Radar Fixo 70</name></wpt>
+          <wpt lat="-22.9520" lon="-43.2120"><name>Semáforo com Câmera</name></wpt>
+          <wpt lat="-22.9540" lon="-43.2140"><name>Polícia Rodoviária</name></wpt>
+        </gpx>
+        """
+        let resGPX = try MapaRadarImporter.parse(data: Data(gpx.utf8), filename: "maparadar.gpx")
+        #expect(resGPX.cameras.count == 2)
+        #expect(resGPX.cameras[0].kind == .fixed && resGPX.cameras[0].maxspeedKmh == 70)
+        #expect(resGPX.cameras[1].kind == .trafficLightCamera)
+        #expect(resGPX.hazards.count == 1 && resGPX.hazards[0].kind == .police)
+
+        // 3. MapaRadar KML export (both <name> and real maparadar.com <styleUrl> format)
+        let kml = """
+        <kml><Document>
+          <Placemark><name>Semáforo com Radar 60</name><Point><coordinates>-43.30,-23.00,0</coordinates></Point></Placemark>
+          <Placemark><name>Pedágio</name><Point><coordinates>-43.31,-23.01,0</coordinates></Point></Placemark>
+          <Placemark><description><![CDATA[ID: <b>37</b><br/>Radar Fixo - 30 km]]></description><styleUrl>#fixed_30km</styleUrl><Point><coordinates>-43.03,-22.66,0</coordinates></Point></Placemark>
+          <Placemark><styleUrl>#traffic_camera</styleUrl><Point><coordinates>-43.04,-22.67,0</coordinates></Point></Placemark>
+          <Placemark><styleUrl>#traffic_light_50km</styleUrl><Point><coordinates>-43.05,-22.68,0</coordinates></Point></Placemark>
+          <Placemark><styleUrl>#highway_patrol</styleUrl><Point><coordinates>-43.06,-22.69,0</coordinates></Point></Placemark>
+          <Placemark><styleUrl>#speed_bump</styleUrl><Point><coordinates>-43.07,-22.70,0</coordinates></Point></Placemark>
+        </Document></kml>
+        """
+        let resKML = try MapaRadarImporter.parse(data: Data(kml.utf8), filename: "maparadar.kml")
+        #expect(resKML.cameras.count == 4)
+        #expect(resKML.cameras[0].kind == .trafficLightRadar && resKML.cameras[0].maxspeedKmh == 60)
+        #expect(resKML.cameras[1].kind == .fixed && resKML.cameras[1].maxspeedKmh == 30)
+        #expect(resKML.cameras[2].kind == .trafficLightCamera && resKML.cameras[2].maxspeedKmh == nil)
+        #expect(resKML.cameras[3].kind == .trafficLightRadar && resKML.cameras[3].maxspeedKmh == 50)
+        #expect(resKML.hazards.map(\.kind) == [.toll, .police, .bump])
+
+        // 4. Deduplication prefers MapaRadar within 80 m and keeps distant OSM cameras
+        let osmNear = SpeedCamera(
+            id: 1001,
+            coordinate: CLLocationCoordinate2D(latitude: -22.90685, longitude: -43.17292),
+            maxspeedKmh: 50,
+            isSection: false,
+            kind: .fixed
+        )
+        let osmFar = SpeedCamera(
+            id: 1002,
+            coordinate: CLLocationCoordinate2D(latitude: -22.9900, longitude: -43.2500),
+            maxspeedKmh: 90,
+            isSection: false,
+            kind: .fixed
+        )
+        let merged = MapaRadarImporter.mergeCameras(
+            mapaRadar: [resIGO.cameras[0]],
+            osm: [osmNear, osmFar],
+            dedupeMeters: 80
+        )
+        #expect(merged.count == 2)
+        #expect(merged.contains { $0.id == resIGO.cameras[0].id })
+        #expect(!merged.contains { $0.id == osmNear.id })
+        #expect(merged.contains { $0.id == osmFar.id })
+    }
+
+    @Test func extraOSMMapProvidersAndCustomXYZBehaveCorrectly() {
+        let prevProvider = MapTileProviderConfig.selectedProvider
+        let prevGoogleKey = MapTileProviderConfig.googleAPIKey
+        let prevCustom = MapTileProviderConfig.customURLTemplate
+        defer {
+            MapTileProviderConfig.sync(provider: prevProvider, googleAPIKey: prevGoogleKey, customURLTemplate: prevCustom)
+        }
+
+        // Esri Dark Gray: native dark map (never color-inverted in dark mode) + 30-day offline cache
+        MapTileProviderConfig.sync(provider: .esriDark)
+        #expect(MapTileProviderConfig.effectiveProvider == .esriDark)
+        #expect(MapTileProvider.esriDark.isNativeDarkMap == true)
+        #expect(MapTileProvider.esriDark.allowsPersistentDiskCache == true)
+        #expect(MapStyle.dark.compositeTransform(theme: .waze) == nil)
+        #expect(MapStyle.dark.compositeTransform(theme: .apple) == nil)
+        #expect(MapStyle.light.tileURLTemplate.contains("World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"))
+
+        // Esri Clean Urban, Esri Street, Esri Light, and OSM Clean (HOT)
+        MapTileProviderConfig.sync(provider: .esriCleanUrban)
+        #expect(MapStyle.light.tileURLTemplate.contains("World_Topo_Map/MapServer/tile/{z}/{y}/{x}"))
+        #expect(MapTileProvider.esriCleanUrban.allowsPersistentDiskCache == true)
+        #expect(MapStyle.light.compositeTransform(theme: .apple) != nil)
+        #expect(MapStyle.dark.compositeTransform(theme: .apple) != nil)
+
+        MapTileProviderConfig.sync(provider: .esriStreet)
+        #expect(MapStyle.light.tileURLTemplate.contains("World_Street_Map/MapServer/tile/{z}/{y}/{x}"))
+        #expect(MapStyle.dark.compositeTransform(theme: .waze) != nil)
+
+        // Video quality presets
+        #expect(DashNavSettings.VideoQuality.stable.bitrate == 512_000)
+        #expect(DashNavSettings.VideoQuality.high.bitrate == 800_000)
+        #expect(DashNavSettings.VideoQuality.ultra.bitrate == 1_000_000)
+
+        MapTileProviderConfig.sync(provider: .esriLight)
+        #expect(MapStyle.light.tileURLTemplate.contains("World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}"))
+
+        MapTileProviderConfig.sync(provider: .osmHot)
+        #expect(MapStyle.light.tileURLTemplate.contains("tile.openstreetmap.fr/hot"))
+        #expect(MapStyle.light.subdomains == ["a", "b", "c"])
+
+        // Esri World Imagery Satellite: keyless, offline-cacheable, never inverted, {z}/{y}/{x}
+        MapTileProviderConfig.sync(provider: .esriSatellite)
+        #expect(MapTileProvider.esriSatellite.requiresGoogleAPIKey == false)
+        #expect(MapTileProvider.esriSatellite.isSatelliteImagery == true)
+        #expect(MapStyle.dark.compositeTransform(theme: .waze) == nil)
+        #expect(MapStyle.light.tileURLTemplate.contains("World_Imagery/MapServer/tile/{z}/{y}/{x}"))
+
+        // Custom XYZ: invalid template falls back to OSM; valid template activates and hashes namespace
+        MapTileProviderConfig.sync(provider: .customXYZ, customURLTemplate: "invalid-url")
+        #expect(MapTileProviderConfig.effectiveProvider == .osm)
+        MapTileProviderConfig.sync(provider: .customXYZ, customURLTemplate: "https://{s}.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png")
+        #expect(MapTileProviderConfig.effectiveProvider == .customXYZ)
+        #expect(MapStyle.light.tileURLTemplate.contains("tile-cyclosm.openstreetmap.fr"))
+        #expect(MapStyle.light.tileCacheNamespace.hasPrefix("custom_"))
+
+        // Apple 3D road incident asset mapping (all 7 new pins)
+        #expect(MapFrame.hazardAssetName(kind: .warning, sign: "robbery") == "hud_icon_ladrao_assalto")
+        #expect(MapFrame.hazardAssetName(kind: .warning, sign: "accident") == "hud_icon_acidente")
+        #expect(MapFrame.hazardAssetName(kind: .warning, sign: "roadworks") == "hud_icon_obras")
+        #expect(MapFrame.hazardAssetName(kind: .warning, sign: "pothole") == "hud_icon_buraco")
+        #expect(MapFrame.hazardAssetName(kind: .warning, sign: "flooding") == "hud_icon_inundacao")
+        #expect(MapFrame.hazardAssetName(kind: .warning, sign: "waterlogged") == "hud_icon_passagem_molhada")
+        #expect(MapFrame.hazardAssetName(kind: .ford) == "hud_icon_passagem_molhada")
+        #expect(MapFrame.hazardAssetName(kind: .warning, sign: "slippery_road") == "hud_icon_pista_escorregadia")
+    }
+
+    @Test func tomTomIncidentsV5AndCustomHazardStore() async {
+        let box = SpeedCameraService.BBox(south: -23.02, west: -43.30, north: -22.88, east: -43.12)
+        #expect(TomTomIncidentsService.incidentDetailsURL(box: box, apiKey: "") == nil)
+        let url = TomTomIncidentsService.incidentDetailsURL(box: box, apiKey: "demo-key")
+        #expect(url?.absoluteString.contains("/traffic/services/5/incidentDetails") == true)
+        #expect(url?.absoluteString.contains("language=pt-BR") == true)
+        #expect(url?.absoluteString.contains("timeValidityFilter=present") == true)
+
+        // GeoJSON payload with Point + LineString incidents (both int and string iconCategory)
+        let json = """
+        {
+          "incidents": [
+            {
+              "type": "Feature",
+              "geometry": { "type": "Point", "coordinates": [-43.185, -22.952] },
+              "properties": { "id": "inc-acc-1", "iconCategory": 1 }
+            },
+            {
+              "type": "Feature",
+              "geometry": { "type": "LineString", "coordinates": [[-43.20, -22.94], [-43.19, -22.93], [-43.18, -22.92]] },
+              "properties": { "id": "inc-work-2", "iconCategory": 9 }
+            },
+            {
+              "type": "Feature",
+              "geometry": { "type": "Point", "coordinates": [-43.21, -22.96] },
+              "properties": { "id": "inc-flood-3", "iconCategory": 11 }
+            },
+            {
+              "type": "Feature",
+              "geometry": { "type": "Point", "coordinates": [-43.22, -22.97] },
+              "properties": { "id": "inc-slip-4", "iconCategory": "dangerousConditions" }
+            },
+            {
+              "type": "Feature",
+              "geometry": { "type": "Point", "coordinates": [-43.23, -22.98] },
+              "properties": { "id": "inc-jam-skip", "iconCategory": 6 }
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let parsed = TomTomIncidentsService.parseIncidentsJSON(json)
+        #expect(parsed.count == 4)
+        #expect(parsed.map(\.sign) == ["accident", "roadworks", "flooding", "slippery_road"])
+        #expect(parsed[1].lat == -22.93 && parsed[1].lon == -43.19)
+        #expect(parsed.allSatisfy { $0.id < 0 && $0.kind == .warning })
+
+        // Offline custom rider hazard store (all 7 Waze-style manual pins)
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("custom_hazards_test_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        await MainActor.run {
+            let store = CustomHazardStore(fileURL: tmp)
+            #expect(store.isEmpty)
+            for k in CustomHazardKind.allCases {
+                let saved = store.add(kind: k, lat: -22.95, lon: -43.18)
+                let h = saved.toRoadHazard()
+                #expect(MapFrame.hazardAssetName(kind: h.kind, sign: h.sign) != nil)
+            }
+            #expect(store.count == 7)
+            let reloaded = CustomHazardStore(fileURL: tmp)
+            #expect(reloaded.count == 7)
+            #expect(reloaded.hazards(in: box).count == 7)
+            reloaded.clear()
+            #expect(reloaded.isEmpty)
+        }
+    }
+
+    @Test func motoHud18AlertsAndBannerStyles() {
+        #expect(DashNavSettings.AlertBannerStyle.curved.label.contains("Curva"))
+        #expect(DashNavSettings.AlertBannerStyle.straight.label.contains("Reta"))
+
+        func makeAlert(kind: RadarKind = .fixed,
+                       hazard: RoadHazard.Kind? = nil,
+                       sign: String? = nil,
+                       speed: Double? = 50,
+                       limit: Int? = 60,
+                       over: Bool = false) -> RadarAlertTracker.Alert {
+            RadarAlertTracker.Alert(
+                cameraID: 1, distanceMeters: 200, maxspeedKmh: limit,
+                riderSpeedKmh: speed, isSection: false, kind: kind,
+                hazardKind: hazard, hazardSign: sign, isOverLimit: over,
+                intensity: .medium, progress: 0.6,
+                beepIntervalSeconds: 0.6, beepFrequencyHz: 960, doublePulse: false
+            )
+        }
+
+        // 3-stage speed coloring: Verde / Amarelo / Vermelho
+        let safe = MapFrame.motoHudSpec(for: makeAlert(kind: .trafficLightRadar, speed: 50, limit: 60, over: false),
+                                        displaySpeed: 50, displayLimit: 60, distText: "200 m", imperial: false)
+        let warn = MapFrame.motoHudSpec(for: makeAlert(kind: .trafficLightRadar, speed: 60, limit: 60, over: false),
+                                        displaySpeed: 60, displayLimit: 60, distText: "200 m", imperial: false)
+        let crit = MapFrame.motoHudSpec(for: makeAlert(kind: .trafficLightRadar, speed: 75, limit: 60, over: true),
+                                        displaySpeed: 75, displayLimit: 60, distText: "200 m", imperial: false)
+        #expect(safe.subtitle.contains("Velocidade segura"))
+        #expect(warn.subtitle.contains("Reduza"))
+        #expect(crit.subtitle.contains("Velocidade excessiva"))
+
+        // Key hazards from the 18-item Moto-HUD catalog
+        #expect(MapFrame.motoHudSpec(for: makeAlert(hazard: .police), displaySpeed: nil, displayLimit: nil, distText: "300 m", imperial: false).iconAsset == "hud_icon_policia_rodoviaria")
+        #expect(MapFrame.motoHudSpec(for: makeAlert(hazard: .toll), displaySpeed: nil, displayLimit: nil, distText: "300 m", imperial: false).iconAsset == "hud_icon_pedagio")
+        #expect(MapFrame.motoHudSpec(for: makeAlert(hazard: .bump), displaySpeed: nil, displayLimit: nil, distText: "80 m", imperial: false).iconAsset == "hud_icon_lombada")
+        #expect(MapFrame.motoHudSpec(for: makeAlert(hazard: .warning, sign: "accident"), displaySpeed: nil, displayLimit: nil, distText: "250 m", imperial: false).iconAsset == "hud_icon_acidente")
+        #expect(MapFrame.motoHudSpec(for: makeAlert(hazard: .warning, sign: "roadworks"), displaySpeed: nil, displayLimit: nil, distText: "250 m", imperial: false).iconAsset == "hud_icon_obras")
+        #expect(MapFrame.motoHudSpec(for: makeAlert(hazard: .warning, sign: "pothole"), displaySpeed: nil, displayLimit: nil, distText: "150 m", imperial: false).iconAsset == "hud_icon_buraco")
+        #expect(MapFrame.motoHudSpec(for: makeAlert(hazard: .warning, sign: "slippery_road"), displaySpeed: nil, displayLimit: nil, distText: "150 m", imperial: false).iconAsset == "hud_icon_pista_escorregadia")
+        #expect(MapFrame.motoHudSpec(for: makeAlert(hazard: .warning, sign: "flooding"), displaySpeed: nil, displayLimit: nil, distText: "200 m", imperial: false).iconAsset == "hud_icon_inundacao")
+        #expect(MapFrame.motoHudSpec(for: makeAlert(hazard: .warning, sign: "robbery"), displaySpeed: nil, displayLimit: nil, distText: "300 m", imperial: false).iconAsset == "hud_icon_ladrao_assalto")
+        #expect(MapFrame.motoHudSpec(for: makeAlert(hazard: .warning, sign: "side_winds"), displaySpeed: nil, displayLimit: nil, distText: "200 m", imperial: false).iconAsset == "hud_icon_placa_perigo")
+    }
+
+    @Test func motoWeatherIconsAndIncomingCallModal() {
+        // Light & Dark MotoWeather icon mapping from icones de tempo.jpg
+        #expect(MapFrame.motoWeatherIconName(for: .storm, isLight: true) == "MotoWeatherStormLight")
+        #expect(MapFrame.motoWeatherIconName(for: .storm, isLight: false) == "MotoWeatherStormDark")
+        #expect(MapFrame.motoWeatherIconName(for: .rain, isLight: true) == "MotoWeatherRainLight")
+        #expect(MapFrame.motoWeatherIconName(for: .fog, isLight: false) == "MotoWeatherFogDark")
+        #expect(MapFrame.motoWeatherIconName(for: .wind, isLight: true) == "MotoWeatherWindLight")
+        #expect(MapFrame.motoWeatherIconName(for: .rain, isLight: false, title: "ALAGAMENTO") == "MotoWeatherFloodDark")
+        #expect(MapFrame.motoWeatherIconName(for: .ice, isLight: true, title: "GRANIZO") == "MotoWeatherHailLight")
+
+        // Incoming / active WhatsApp & Cellular call URL parsing
+        let waCall = URL(string: "tripperdash://notify?app=whatsapp_call&caller=Mariana%20Santos&subtitle=Celular")!
+        let parsed = AppStatus.parseCallNotifyURL(waCall)
+        #expect(parsed?.source == "LIGAÇÃO WHATSAPP")
+        #expect(parsed?.caller == "Mariana Santos")
+        #expect(parsed?.subtitle == "Celular")
+        #expect(parsed?.isActive == false)
+
+        let activeCall = URL(string: "tripperdash://notify?app=call&caller=Carlos&active=1")!
+        let parsedActive = AppStatus.parseCallNotifyURL(activeCall)
+        #expect(parsedActive?.source == "LIGAÇÃO RECEBIDA")
+        #expect(parsedActive?.isActive == true)
+    }
+}

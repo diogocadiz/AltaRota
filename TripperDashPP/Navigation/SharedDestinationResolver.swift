@@ -1,0 +1,554 @@
+//
+//  SharedDestinationResolver.swift
+//  TripperDashPP
+//
+//  "Share to TripperDash++" — Tesla-style. When the rider shares a place
+//  or a route from Google Maps, Apple Maps, Kurviger or Calimoto into the app, this resolves
+//  the shared payload (a URL or a plain-text blob) into an ordered list
+//  of waypoints that pre-fill the planner.
+//
+//  Two halves:
+//    • A PURE parser (`parse(...)`) — URL/text → [ResolvedWaypoint].
+//      No I/O, fully unit-testable (Python mirror in
+//      tools/fake_dash/tests/test_shared_destination_resolver.py).
+//    • A thin async wrapper (`resolve(...)`) that first follows a
+//      short-link redirect (maps.app.goo.gl carries NO coords —
+//      it's a pure redirect) before handing the expanded URL to the
+//      parser. Network only happens for the short-link case.
+//
+//  Graceful degradation (Martin, 8/2026): when nothing geocodable can be
+//  extracted (offline short-link, unknown Google URL shape), we still
+//  surface whatever human-readable label we found (place/road name) as a
+//  `.searchHint` so the planner can open with its search field pre-filled
+//  for a manual lookup — never a dead end.
+//
+
+import CoreLocation
+import Foundation
+
+/// One resolved stop from a shared link/text.
+struct ResolvedWaypoint: Equatable, Sendable {
+    /// Present when we recovered real coordinates.
+    var coordinate: CLLocationCoordinate2D?
+    /// Human-readable label (place/road name), when known.
+    var name: String?
+
+    init(coordinate: CLLocationCoordinate2D? = nil, name: String? = nil) {
+        self.coordinate = coordinate
+        self.name = name
+    }
+
+    static func == (l: ResolvedWaypoint, r: ResolvedWaypoint) -> Bool {
+        l.name == r.name
+            && l.coordinate?.latitude == r.coordinate?.latitude
+            && l.coordinate?.longitude == r.coordinate?.longitude
+    }
+}
+
+/// Outcome of resolving a shared payload.
+enum ShareResolution: Equatable, Sendable {
+    /// One or more stops with coordinates — pre-fill the planner directly.
+    /// A single element is a single destination; 2+ is a multi-stop route.
+    case waypoints([ResolvedWaypoint])
+    /// No coordinates recovered, but we have a label to search for —
+    /// open the planner's search field pre-filled with this text.
+    case searchHint(String)
+    /// Nothing usable at all.
+    case empty
+}
+
+enum SharedDestinationResolver {
+
+    // MARK: - Public async entry
+
+    /// Resolve a shared payload. `urlFollower` expands a short-link to its
+    /// redirect target (injected so tests stay offline); defaults to a
+    /// real bounded HEAD/GET follow.
+    static func resolve(
+        text: String?,
+        url: URL?,
+        urlFollower: (URL) async -> URL? = Self.followRedirect
+    ) async -> ShareResolution {
+        // Prefer an explicit URL; otherwise scrape the first URL out of the
+        // shared text (Google often shares "Name\nhttps://maps.app.goo.gl/…").
+        let primaryURL = url ?? Self.firstURL(in: text)
+
+        // Calimoto links carry no coordinates; the app fetches the route
+        // track (CalimotoImporter). Nothing here, not even a search hint.
+        if let u = primaryURL, isCalimoto(u) { return .empty }
+
+        if let u = primaryURL {
+            // Short-links carry no coords — expand first. Covers Google
+            // (maps.app.goo.gl) AND the new Apple short form (maps.apple/p/…).
+            if Self.isShortLink(u), let expanded = await urlFollower(u) {
+                let r = parse(url: expanded, text: text)
+                if case .empty = r {} else { return r }
+            }
+            // An unexpanded kurv.gr link: the text around it is a route title,
+            // not a place, so no search hint; the app retries the raw link.
+            if (u.host ?? "").lowercased() == "kurv.gr" { return .empty }
+            let r = parse(url: u, text: text)
+            if case .empty = r {} else { return r }
+        }
+
+        // No URL, or URL yielded nothing → fall back to the text itself.
+        return parse(url: nil, text: text)
+    }
+
+    // MARK: - Pure parser
+
+    /// Pure: derive waypoints (or a search hint) from a URL and/or text.
+    /// No I/O. This is the unit-tested core.
+    static func parse(url: URL?, text: String?) -> ShareResolution {
+        if let u = url {
+            let host = (u.host ?? "").lowercased()
+
+            // --- Apple Maps (incl. new maps.apple short host & /place) ---
+            if host.contains("maps.apple") {
+                if let wps = parseAppleMaps(u), !wps.isEmpty {
+                    return .waypoints(wps)
+                }
+            }
+
+            // --- Google Maps (expanded) ---
+            if host.contains("google.") || host.contains("goo.gl") {
+                if let wps = parseGoogleMaps(u), !wps.isEmpty {
+                    return .waypoints(wps)
+                }
+            }
+
+            // --- Kurviger (kurviger.de / .com / api.kurviger.de, expanded kurv.gr) ---
+            if host.contains("kurviger.") {
+                if let wps = parseKurviger(u), !wps.isEmpty {
+                    return .waypoints(wps)
+                }
+            }
+
+            // --- Generic geo: URI ---
+            if u.scheme?.lowercased() == "geo", let c = parseGeoURI(u) {
+                return .waypoints([ResolvedWaypoint(coordinate: c)])
+            }
+        }
+
+        // --- Text fallbacks ---
+        if let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            // Bare "lat, lon" pair anywhere in the text.
+            if let c = parseLatLonPair(t) {
+                return .waypoints([ResolvedWaypoint(coordinate: c)])
+            }
+            // Otherwise the best human label we can offer for manual search:
+            // strip any URLs out of the text, keep the first non-empty line.
+            if let hint = searchHint(from: t) {
+                return .searchHint(hint)
+            }
+        }
+
+        return .empty
+    }
+
+    // MARK: - Apple Maps
+
+    /// `https://maps.apple.com/?...` — coords live in `ll` / `sll` / `q`
+    /// (`lat,lon`); multi-stop uses `saddr`/`daddr` (address OR `lat,lon`).
+    static func parseAppleMaps(_ url: URL) -> [ResolvedWaypoint]? {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        let items = comps.queryItems ?? []
+        func value(_ k: String) -> String? {
+            items.first { $0.name.lowercased() == k }?.value
+        }
+        var out: [ResolvedWaypoint] = []
+
+        // Ordered start → destination when present (a shared route).
+        for key in ["saddr", "daddr"] {
+            if let v = value(key) {
+                if let c = parseLatLonPair(v) {
+                    out.append(ResolvedWaypoint(coordinate: c))
+                } else if !v.isEmpty {
+                    out.append(ResolvedWaypoint(name: v))
+                }
+            }
+        }
+        if !out.isEmpty { return out }
+
+        // Single place: ll / sll / q / coordinate + optional name.
+        // The new maps.apple.com/place?… form carries `name=` and
+        // `coordinate=lat,lon`; older forms use `q`.
+        let name = value("name") ?? value("q").flatMap { v -> String? in
+            // `q` can be "lat,lon" OR a place name.
+            parseLatLonPair(v) == nil ? v : nil
+        }
+        for key in ["ll", "sll", "q", "coordinate"] {
+            if let v = value(key), let c = parseLatLonPair(v) {
+                return [ResolvedWaypoint(coordinate: c, name: name)]
+            }
+        }
+        if let name { return [ResolvedWaypoint(name: name)] }
+        return nil
+    }
+
+    // MARK: - Google Maps
+
+    /// Expanded Google URLs come in several shapes:
+    ///   • `/maps/dir/A/B/C/...`            → multi-stop route (each seg a WP)
+    ///   • `/maps/place/Name/@lat,lng,z`    → single place
+    ///   • `?q=lat,lng` / `?query=lat,lng`  → single place
+    ///   • `...!3dLAT!4dLNG...`             → embedded place coords
+    static func parseGoogleMaps(_ url: URL) -> [ResolvedWaypoint]? {
+        let full = url.absoluteString
+        let path = url.path
+
+        // --- /dir/ multi-stop ---
+        if let range = path.range(of: "/dir/") {
+            let tail = String(path[range.upperBound...])
+            let segs = tail.split(separator: "/").map(String.init)
+                .filter { !$0.hasPrefix("@") && !$0.hasPrefix("data=") && !$0.isEmpty }
+            var out: [ResolvedWaypoint] = []
+            for seg in segs {
+                let decoded = seg.removingPercentEncoding ?? seg
+                let cleaned = decoded.replacingOccurrences(of: "+", with: " ")
+                if let c = parseLatLonPair(cleaned) {
+                    out.append(ResolvedWaypoint(coordinate: c))
+                } else if !cleaned.isEmpty {
+                    out.append(ResolvedWaypoint(name: cleaned))
+                }
+            }
+            // Also honor destination coords in the @lat,lng if the last seg
+            // was a name but we can still anchor the view — skip: keep names.
+            if !out.isEmpty { return out }
+        }
+
+        // --- saddr/daddr query route (Google's "directions" share) ---
+        // e.g. ?saddr=50.23,14.17&daddr=Zvoleněves — start + destination,
+        // each either "lat,lon" or a place name (name geocoded downstream).
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            func qval(_ k: String) -> String? {
+                comps.queryItems?.first { $0.name.lowercased() == k }?.value
+            }
+            var route: [ResolvedWaypoint] = []
+            for key in ["saddr", "daddr"] {
+                guard let raw = qval(key), !raw.isEmpty else { continue }
+                // Google packs multiple destinations into one daddr joined by
+                // "to:" (e.g. "Zvoleněves to:Prague"). Split into segments.
+                let decoded = (raw.removingPercentEncoding ?? raw)
+                    .replacingOccurrences(of: "+", with: " ")
+                let segments = decoded
+                    .components(separatedBy: "to:")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                for seg in segments {
+                    if let c = parseLatLonPair(seg) {
+                        route.append(ResolvedWaypoint(coordinate: c))
+                    } else {
+                        route.append(ResolvedWaypoint(name: seg))
+                    }
+                }
+            }
+            if !route.isEmpty { return route }
+        }
+
+        // --- /place/ single ---
+        var placeName: String?
+        if let r = path.range(of: "/place/") {
+            let tail = String(path[r.upperBound...])
+            if let nameSeg = tail.split(separator: "/").first {
+                let decoded = (String(nameSeg).removingPercentEncoding ?? String(nameSeg))
+                    .replacingOccurrences(of: "+", with: " ")
+                if !decoded.hasPrefix("@") { placeName = decoded }
+            }
+        }
+
+        // Query q=/query= (may be lat,lon or a name).
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            for item in comps.queryItems ?? [] {
+                let n = item.name.lowercased()
+                if (n == "q" || n == "query" || n == "destination"), let v = item.value {
+                    if let c = parseLatLonPair(v) {
+                        return [ResolvedWaypoint(coordinate: c, name: placeName)]
+                    } else if placeName == nil, !v.isEmpty {
+                        placeName = v
+                    }
+                }
+            }
+        }
+
+        // The embedded pin is the destination; @lat,lng is only the camera
+        // centre, often hundreds of metres away. Keep route parsing above
+        // this so a multi-stop share is never collapsed to a single pin.
+        if let c = parseBangCoord(full.removingPercentEncoding ?? full) {
+            return [ResolvedWaypoint(coordinate: c, name: placeName)]
+        }
+
+        // Camera-centre fallback for links without a destination pin.
+        if let c = parseAtCoord(full) {
+            return [ResolvedWaypoint(coordinate: c, name: placeName)]
+        }
+        if let placeName { return [ResolvedWaypoint(name: placeName)] }
+        return nil
+    }
+
+    // MARK: - Kurviger
+
+    /// `https://kurviger.de/?point=lat,lon&point=…&pname.0=Name&shaping.1=true`
+    /// — every `point` in order (start, stops and shaping points), named by
+    /// the matching `pname.N` (shaping points unnamed). Shaping points are
+    /// kept as stops so the Apple-routed legs still follow the curvy roads
+    /// the rider planned.
+    // ponytail: shaping points become plain stops (named "Stop N"); a real
+    // via kind in PlannedRoute if riders want them skipped on arrival.
+    static func parseKurviger(_ url: URL) -> [ResolvedWaypoint]? {
+        guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems else { return nil }
+        let points = items.filter { $0.name == "point" }.compactMap(\.value)
+        // A `pname.N` / `shaping.N` index past the last point means the link
+        // lost points (seen live: kurv.gr/3GJsM, 3 points, names up to .7), so
+        // the names no longer line up with the points: drop them all.
+        let truncated = items.contains { item in
+            ["pname.", "shaping."].contains { item.name.hasPrefix($0)
+                && (Int(item.name.dropFirst($0.count)) ?? 0) >= points.count }
+        }
+        var out: [ResolvedWaypoint] = []
+        for (i, p) in points.enumerated() {
+            guard let c = parseLatLonPair(p) else { continue }
+            // Shaping points stay unnamed: their pname is a road ("L 400"),
+            // and unnamed is what lets a long route thin them before real stops.
+            let shaping = items.contains { $0.name == "shaping.\(i)" && $0.value == "true" }
+            let name = truncated || shaping ? nil : items.first(where: { $0.name == "pname.\(i)" })?.value
+            out.append(ResolvedWaypoint(coordinate: c, name: name?.isEmpty == false ? name : nil))
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    // MARK: - Coordinate scanners
+
+    /// `@37.33,-122.03,15z` → first coord pair after an `@`.
+    static func parseAtCoord(_ s: String) -> CLLocationCoordinate2D? {
+        guard let at = s.range(of: "@") else { return nil }
+        let tail = String(s[at.upperBound...])
+        let head = tail.prefix { $0.isNumber || $0 == "." || $0 == "-" || $0 == "," }
+        return parseLatLonPair(String(head))
+    }
+
+    /// `!3d50.0755!4d14.4378` → Google's embedded place pin.
+    static func parseBangCoord(_ s: String) -> CLLocationCoordinate2D? {
+        let pattern = #"!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)(?=[!/?#&]|$)"#
+        // ponytail: last pair wins; every real link seen has one pair (the
+        // place's `!8m2` block), which pair wins with several is unverified.
+        // Explicit `.last`: `.backwards` is ignored for `.regularExpression`
+        // searches and would silently return the first.
+        guard let re = try? NSRegularExpression(pattern: pattern),
+              let m = re.matches(in: s, range: NSRange(s.startIndex..., in: s)).last,
+              let latR = Range(m.range(at: 1), in: s), let lonR = Range(m.range(at: 2), in: s),
+              let lat = Double(s[latR]), let lon = Double(s[lonR]) else { return nil }
+        return validCoord(lat: lat, lon: lon)
+    }
+
+    /// `geo:lat,lon` / `geo:lat,lon?q=...`.
+    static func parseGeoURI(_ url: URL) -> CLLocationCoordinate2D? {
+        // scheme is "geo", the "path"/opaque holds "lat,lon".
+        let body = url.absoluteString
+            .replacingOccurrences(of: "geo:", with: "")
+            .split(separator: "?").first.map(String.init) ?? ""
+        return parseLatLonPair(body)
+    }
+
+    /// Parse a "lat,lon" (or "lat, lon", "(lat, lon)", or DMS `22°57'06.9"S 43°12'37.8"W`) pair.
+    static func parseLatLonPair(_ s: String) -> CLLocationCoordinate2D? {
+        let cleaned = s.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "()")))
+        // 1) Try standard decimal "lat, lon"
+        let parts = cleaned.split(separator: ",", maxSplits: 2, omittingEmptySubsequences: true)
+        if parts.count >= 2 {
+            let latStr = parts[0].trimmingCharacters(in: .whitespaces)
+            let lonStr = parts[1].trimmingCharacters(in: .whitespaces)
+            if let lat = Double(latStr), let lon = Double(lonStr),
+               let coord = validCoord(lat: lat, lon: lon) {
+                return coord
+            }
+        }
+        // 2) Try Google Maps DMS format: 22°57'06.9"S 43°12'37.8"W (also supports L/O in pt-BR)
+        if let dms = parseDMSCoord(cleaned) {
+            return dms
+        }
+        return nil
+    }
+
+    /// Parse degrees/minutes/seconds coordinates copied from Google Maps, e.g.
+    /// `22°57'06.9"S 43°12'37.8"W` or `22° 57' 06.9" S, 43° 12' 37.8" O`.
+    static func parseDMSCoord(_ s: String) -> CLLocationCoordinate2D? {
+        let pattern = #"(\d{1,3})\s*°\s*(\d{1,2})\s*[′']\s*(\d{1,2}(?:[.,]\d+)?)\s*[″"]?\s*([NnSsEeWwLlOo])"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = s as NSString
+        let matches = regex.matches(in: s, range: NSRange(location: 0, length: ns.length))
+        guard matches.count >= 2 else { return nil }
+
+        func extract(_ m: NSTextCheckingResult) -> (value: Double, hemi: String)? {
+            guard m.numberOfRanges == 5 else { return nil }
+            let degStr = ns.substring(with: m.range(at: 1))
+            let minStr = ns.substring(with: m.range(at: 2))
+            let secStr = ns.substring(with: m.range(at: 3)).replacingOccurrences(of: ",", with: ".")
+            let hemi   = ns.substring(with: m.range(at: 4)).uppercased()
+            guard let d = Double(degStr), let mn = Double(minStr), let sc = Double(secStr),
+                  mn < 60, sc < 60 else { return nil }
+            var val = d + mn / 60.0 + sc / 3600.0
+            if hemi == "S" || hemi == "W" || hemi == "O" { val = -val }
+            return (val, hemi)
+        }
+
+        guard let first = extract(matches[0]), let second = extract(matches[1]) else { return nil }
+        let lat: Double
+        let lon: Double
+        if (first.hemi == "N" || first.hemi == "S") && (second.hemi == "E" || second.hemi == "W" || second.hemi == "L" || second.hemi == "O") {
+            lat = first.value; lon = second.value
+        } else if (second.hemi == "N" || second.hemi == "S") && (first.hemi == "E" || first.hemi == "W" || first.hemi == "L" || first.hemi == "O") {
+            lat = second.value; lon = first.value
+        } else {
+            return nil
+        }
+        return validCoord(lat: lat, lon: lon)
+    }
+
+    /// True when the search bar text is a pasted coordinate (decimal or DMS)
+    /// or a supported Google/Apple/Kurviger map link.
+    static func looksLikeCoordinateOrMapLink(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if parseLatLonPair(trimmed) != nil { return true }
+        if let u = firstURL(in: trimmed), isSupportedMapsURL(u) { return true }
+        return false
+    }
+
+    static func validCoord(lat: Double, lon: Double) -> CLLocationCoordinate2D? {
+        guard lat >= -90, lat <= 90, lon >= -180, lon <= 180,
+              !(lat == 0 && lon == 0) else { return nil }
+        return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+    }
+
+    // MARK: - Text helpers
+
+    /// Whether a shared URL comes from a source we can actually parse:
+    /// Google Maps (incl. short-links), Apple Maps (incl. the maps.apple/p/
+    /// short form), Kurviger (incl. kurv.gr short-links), Calimoto, or a bare
+    /// `geo:` URI. Anything else (Waze, a browser
+    /// sharing a random article, another navigation app) is unsupported and
+    /// the Share extension surfaces a friendly "Unsupported share"
+    /// message instead of silently handing junk to the app.
+    static func isSupportedMapsURL(_ url: URL) -> Bool {
+        if url.scheme?.lowercased() == "geo" { return true }
+        let h = (url.host ?? "").lowercased()
+        if h.contains("google.") || h.contains("goo.gl") { return true }
+        if h.contains("maps.apple") { return true }
+        if h.contains("kurviger.") || h == "kurv.gr" { return true }
+        return isCalimoto(url)
+    }
+
+    /// `m.calimoto.com/r/<id>`, `calimoto.com/calimotour/<slug>-r-<id>`.
+    static func isCalimoto(_ url: URL) -> Bool {
+        let h = (url.host ?? "").lowercased()
+        return h == "calimoto.com" || h.hasSuffix(".calimoto.com")
+    }
+
+    static func isShortLink(_ url: URL) -> Bool {
+        let h = (url.host ?? "").lowercased()
+        // Google short-links.
+        if h == "maps.app.goo.gl" || h == "goo.gl" || h.hasSuffix(".app.goo.gl") {
+            return true
+        }
+        // Kurviger short-links: kurv.gr/<code> → kurviger.de/?point=…
+        if h == "kurv.gr" { return true }
+        // New Apple short form: https://maps.apple/p/<id> (host has no .com,
+        // path starts with /p/). Redirects to maps.apple.com/place?…
+        if h == "maps.apple" && url.path.hasPrefix("/p/") {
+            return true
+        }
+        return false
+    }
+
+    /// First http(s) URL embedded in free text.
+    static func firstURL(in text: String?) -> URL? {
+        guard let text else { return nil }
+        let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+        let range = NSRange(text.startIndex..., in: text)
+        let match = detector?.firstMatch(in: text, options: [], range: range)
+        return match?.url
+    }
+
+    /// Best human-readable label for a manual search fallback: strip URLs,
+    /// return the first non-empty line.
+    static func searchHint(from text: String) -> String? {
+        var stripped = text
+        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+            let range = NSRange(text.startIndex..., in: text)
+            for m in detector.matches(in: text, options: [], range: range).reversed() {
+                if let r = Range(m.range, in: stripped) {
+                    stripped.replaceSubrange(r, with: "")
+                }
+            }
+        }
+        let line = stripped
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty }
+        return (line?.isEmpty == false) ? line : nil
+    }
+
+    // MARK: - Redirect follow (real network)
+
+    /// Follow a short-link's redirect to its expanded URL. Bounded. Tries,
+    /// in order: (1) a redirect-capturing delegate that grabs the `Location`
+    /// of the FIRST 3xx (works even when URLSession's auto-follow chokes on a
+    /// cross-host hop like maps.apple → maps.apple.com), then (2) plain
+    /// auto-follow via `response.url`. Sends an iOS User-Agent because some
+    /// map endpoints only emit the 301 for a mobile UA. Returns nil on any
+    /// failure so the caller degrades to the text fallback.
+    static func followRedirect(_ url: URL) async -> URL? {
+        let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+            + "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
+
+        func request(_ method: String) -> URLRequest {
+            var r = URLRequest(url: url)
+            r.httpMethod = method
+            r.timeoutInterval = 10
+            r.setValue(ua, forHTTPHeaderField: "User-Agent")
+            return r
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = true
+
+        // (1) Capture the Location of the first redirect explicitly.
+        let capture = RedirectCapturer()
+        let capSession = URLSession(configuration: config, delegate: capture, delegateQueue: nil)
+        for method in ["HEAD", "GET"] {
+            if let _ = try? await capSession.data(for: request(method)) {
+                if let loc = capture.location, loc != url { return loc }
+            } else if let loc = capture.location, loc != url {
+                return loc
+            }
+        }
+
+        // (2) Fall back to whatever URLSession auto-followed to.
+        let plain = URLSession(configuration: config)
+        for method in ["HEAD", "GET"] {
+            if let (_, resp) = try? await plain.data(for: request(method)),
+               let final = resp.url, final != url {
+                return final
+            }
+        }
+        return nil
+    }
+}
+
+/// Captures the `Location` target of the first HTTP redirect it sees and
+/// lets the redirect proceed. Used by `followRedirect` so a short-link's
+/// expanded URL is recovered even when a plain `response.url` read misses it.
+private final class RedirectCapturer: NSObject, URLSessionTaskDelegate {
+    private(set) var location: URL?
+    func urlSession(_ session: URLSession,
+                    task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        if location == nil { location = request.url }
+        completionHandler(request)   // keep following
+    }
+}
